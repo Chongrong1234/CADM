@@ -1,0 +1,10 @@
+# 冒烟实验矩阵：无网络/CPU 环境下验证全链路（假数据 + 极少迭代）
+dataset: CIFAR10
+synthetic_dataset: true     # 使用内建 FakeData（仅调试）
+ipc: [2]
+seeds: [0]
+methods: [random, dm]
+eval_archs: [MLP]
+eval_epochs: 1              # 传给 run_eval 的 --epochs
+method_overrides:           # 每方法的 --override 列表
+  dm: ["distill.iterations=3", "distill.batch_real_per_class=8"]

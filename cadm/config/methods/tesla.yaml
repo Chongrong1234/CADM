@@ -1,0 +1,47 @@
+# TESLA trajectory-matching baseline
+dataset: CIFAR10
+data_path: /root/autodl-tmp
+seed: 42
+
+ipc: 10
+model: ConvNet3
+losses: []
+loss_weights: {}
+poly_degree: 2
+sw_projections: 32
+num_freqs: 256
+cf_alpha: 0.5
+cf_beta: 0.5
+cf_scale: 300.0
+tv_weight: 0.0
+image_l2_weight: 0.0
+dsa: false
+dsa_pad: 4
+clip_min: -10.0
+clip_max: 10.0
+student_lr: 0.01
+student_steps: 1
+feature_loss: poly
+
+distill:
+  iterations: 3000
+  image_lr: 0.1
+  batch_real_per_class: 256
+  log_interval: 100
+
+eval:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 50
+  workers: 2
+
+paths:
+  deepcore: /root/DeepCore
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results
