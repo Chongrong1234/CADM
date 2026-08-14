@@ -5,3 +5,4 @@ checkpoints/
 logs/
 results/
 tmp_*/
+test_runs/

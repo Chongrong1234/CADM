@@ -9,7 +9,7 @@ lambda_np: 1.0
 pool:
   archs: [MLP]
   checkpoint_epochs: [1]
-  ckpt_dir: checkpoints/debug_embedders
+  ckpt_dir: test_runs/capm_debug/embedders
 
 initialization:
   target_arch: MLP
@@ -45,8 +45,8 @@ eval:
 precompute:
   batch_size: 1024
   kmeans_iterations: 1
-  cache_path: checkpoints/debug_cache/{dataset}_mlp_epoch1_ipc1_prototypes.pt
+  cache_path: test_runs/capm_debug/cache/{dataset}_mlp_epoch1_ipc1_prototypes.pt
 
 paths:
-  checkpoint_dir: checkpoints
-  log_dir: logs
+  checkpoint_dir: test_runs/capm_debug
+  log_dir: test_runs/capm_debug/logs

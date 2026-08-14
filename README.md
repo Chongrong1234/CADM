@@ -51,8 +51,10 @@ python scripts/run_capm.py \
   --device cpu
 
 python scripts/plot_loss_curve.py \
-  --history checkpoints/distill/debug_single_fp32/history.json \
-  --out checkpoints/distill/debug_single_fp32/loss_curve.png
+  --history test_runs/capm_debug/distill/debug_single_fp32/history.json \
+  --out test_runs/capm_debug/distill/debug_single_fp32/loss_curve.png
+
+rm -rf test_runs/
 ```
 
 CUDA 混合精度：
@@ -91,6 +93,7 @@ python scripts/run_method.py --method dm --device cuda
 cd capm
 pytest -q tests
 pytest -q tests/test_capm.py
+python scripts/smoke_capm_models.py --config config/methods/capm_cifar10_ipc10.yaml --device cpu
 ```
 
 ## 工程原则

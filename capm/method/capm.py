@@ -81,7 +81,11 @@ class CAPMDistiller:
             [self.S],
             lr=float(cfg["distill"]["image_lr"]),
         )
-        self.scaler = torch.amp.GradScaler(device="cuda", enabled=self.amp_enabled)
+        self.scaler = torch.amp.GradScaler(
+            device="cuda",
+            init_scale=1.0,
+            enabled=self.amp_enabled,
+        )
 
     def _reference_view(self) -> ViewKey:
         initialization = self.cfg["initialization"]

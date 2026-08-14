@@ -35,6 +35,7 @@ def test_project_layout_files_exist():
         "utils/seed.py",
         "scripts/run_capm.py",
         "scripts/plot_loss_curve.py",
+        "scripts/smoke_capm_models.py",
         "scripts/train_checkpoint_pool.py",
         "scripts/evaluate_synthetic.py",
         "scripts/run_method.py",
