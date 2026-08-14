@@ -1,0 +1,43 @@
+# CAFE: Learning to Condense Dataset by Aligning Features
+dataset: CIFAR10
+data_path: /root/autodl-tmp
+seed: 42
+
+ipc: 10
+model: ConvNet3
+beta: 0.01
+temperature: 0.1
+dsa: false
+outer_max_steps: 20
+outer_window: 3
+outer_tolerance: 0.01
+inner_max_steps: 20
+inner_tolerance: 0.05
+network_lr: 0.01
+network_momentum: 0.9
+network_weight_decay: 0.0005
+dsa_pad: 4
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+
+distill:
+  iterations: 1000
+  image_lr: 1.0
+  image_momentum: 0.5
+  batch_real_per_class: 256
+  log_interval: 100
+
+eval:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 50
+  workers: 2
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

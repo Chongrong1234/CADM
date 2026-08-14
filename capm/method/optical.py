@@ -1,0 +1,125 @@
+"""OPTICAL: OT contribution allocation on top of distribution matching."""
+
+import json
+
+import torch
+from torch import nn
+
+from loss.optimal_transport import optical_dm_loss
+from model.embedder_pool import EmbedderPool
+from model.nets import get_net
+from registry import register_method
+
+from .base import BaseDistiller
+from .common import init_syn_from_real, real_batch_per_class
+
+
+class OPTICALDistiller(BaseDistiller):
+    """OPTICAL's matching-and-approximating objective with DM as its base."""
+
+    def __init__(self, args, dst_train, dst_test, device):
+        super().__init__(args, dst_train, dst_test, device)
+        info = self.cfg["dataset_info"]
+        self.channel = int(info["channel"])
+        self.num_classes = int(info["num_classes"])
+        self.im_size = tuple(info["im_size"])
+        self.ipc = int(self.cfg["ipc"])
+        self.dcfg = self.cfg["distill"]
+        self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+
+    def _new_network(self) -> nn.Module:
+        net = get_net(
+            self.cfg["model"], self.channel, self.num_classes, self.im_size
+        ).to(self.device)
+        net.requires_grad_(False)
+        return net.eval()
+
+    def _class_loss(
+        self,
+        net: nn.Module,
+        real_images: torch.Tensor,
+        synthetic_images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        real_features = EmbedderPool.forward_embed(net, real_images).detach()
+        synthetic_features = EmbedderPool.forward_embed(net, synthetic_images)
+        return optical_dm_loss(
+            real_features,
+            synthetic_features,
+            self.cfg["kernel_variances"],
+            float(self.cfg["entropic_regularization"]),
+            int(self.cfg["sinkhorn_iterations"]),
+        )
+
+    def distill(self):
+        images, labels = init_syn_from_real(
+            self.dst_train,
+            self.num_classes,
+            self.ipc,
+            self.channel,
+            self.im_size,
+            generator=self.generator,
+        )
+        images = nn.Parameter(images.to(self.device))
+        labels = labels.to(self.device)
+        image_optimizer = torch.optim.SGD(
+            [images],
+            lr=float(self.dcfg["image_lr"]),
+            momentum=float(self.dcfg["image_momentum"]),
+        )
+        history = []
+
+        for iteration in range(1, int(self.dcfg["iterations"]) + 1):
+            net = self._new_network()
+            real_by_class = real_batch_per_class(
+                self.dst_train,
+                self.num_classes,
+                int(self.dcfg["batch_real_per_class"]),
+                generator=self.generator,
+            )
+
+            image_optimizer.zero_grad(set_to_none=True)
+            total = images.new_zeros(())
+            entropy = images.new_zeros(())
+            for class_idx in range(self.num_classes):
+                loss, plan = self._class_loss(
+                    net,
+                    real_by_class[class_idx].to(self.device),
+                    images[labels == class_idx],
+                )
+                total = total + loss
+                probabilities = plan / plan.sum()
+                entropy = entropy - (
+                    probabilities * probabilities.log()
+                ).sum()
+            loss = total / self.num_classes
+            loss.backward()
+            image_optimizer.step()
+
+            record = {
+                "iter": iteration,
+                "loss": float(loss.detach()),
+                "allocation_entropy": float((entropy / self.num_classes).detach()),
+            }
+            history.append(record)
+            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                print(
+                    f"[optical {iteration}/{self.dcfg['iterations']}] "
+                    f"loss={record['loss']:.4f} "
+                    f"entropy={record['allocation_entropy']:.4f}"
+                )
+
+        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+            json.dump(history, file, ensure_ascii=False, indent=1)
+        return {
+            "images": images.detach().cpu(),
+            "labels": labels.detach().cpu(),
+            "info": {
+                "final_loss": history[-1]["loss"],
+                "iterations": int(self.dcfg["iterations"]),
+            },
+        }
+
+
+@register_method("optical", "distiller")
+class OPTICAL(OPTICALDistiller):
+    """Registered OPTICAL entrypoint."""

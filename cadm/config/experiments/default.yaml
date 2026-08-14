@@ -1,4 +1,0 @@
-# Default pipeline experiment.
-method: dm
-synthetic_dataset: false
-overrides: []

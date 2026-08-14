@@ -1,0 +1,49 @@
+# DANCE: Dual-View Distribution Alignment for Dataset Condensation
+dataset: CIFAR10
+data_path: /root/autodl-tmp
+seed: 42
+
+ipc: 10
+model: ConvNet3
+factor: 2
+decode_type: multi
+decoder_pad_value: 0.0
+batch_syn_max: 128
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+calibration_steps: 10
+
+pretrain:
+  dir: checkpoints/dance/CIFAR10
+  num_models: 5
+  epochs: 200
+  batch_size: 256
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  print_freq: 100
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  image_momentum: 0.5
+  batch_real_per_class: 64
+  log_interval: 100
+
+eval:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 50
+  workers: 2
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

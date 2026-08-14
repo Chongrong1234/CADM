@@ -1,7 +1,0 @@
-torch>=2.0
-torchvision>=0.15
-pyyaml
-pytest
-# deepcore 以本地源码安装（不修改其任何文件）：
-#   pip install -e /root/DeepCore
-# scripts 运行时会经 config 的 paths.deepcore 复用其顶层 utils.py（train/test 循环）。

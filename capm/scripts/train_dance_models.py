@@ -1,0 +1,70 @@
+"""Train DANCE premodel pairs on real data.
+
+The resulting files are consumed by ``method.dance.DANCEModelPool``:
+``premodel{n}_init.pt`` and ``premodel{n}_trained.pt``.
+"""
+
+import argparse
+import os
+import sys
+
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from dataset import load_dataset
+from model.nets import get_net
+from utils.config import load_method_config
+from utils.evaluate import train_net
+from utils.seed import set_seeds
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="训练 DANCE 初始/最终模型对")
+    parser.add_argument("--config", default=None, help="可选 DANCE 配置覆盖文件")
+    parser.add_argument("--device", default="cuda")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    cfg = load_method_config("dance", user_config=args.config)
+    channel, im_size, num_classes, _, _, _, dst_train, dst_test = load_dataset(
+        cfg["dataset"], cfg["data_path"])
+    pretrain = cfg["pretrain"]
+    directory = pretrain["dir"]
+    os.makedirs(directory, exist_ok=True)
+
+    for index in range(int(pretrain["num_models"])):
+        set_seeds(int(cfg["seed"]) + index)
+        model = get_net(cfg["model"], channel, num_classes, im_size)
+        initial_path = os.path.join(directory, f"premodel{index}_init.pt")
+        final_path = os.path.join(directory, f"premodel{index}_trained.pt")
+        torch.save({"state_dict": model.state_dict()}, initial_path)
+        accuracy = train_net(
+            model,
+            dst_train,
+            dst_test,
+            epochs=int(pretrain["epochs"]),
+            batch_size=int(pretrain["batch_size"]),
+            lr=float(pretrain["lr"]),
+            momentum=float(pretrain["momentum"]),
+            weight_decay=float(pretrain["weight_decay"]),
+            nesterov=bool(pretrain["nesterov"]),
+            min_lr=float(pretrain["min_lr"]),
+            device=args.device,
+            print_freq=int(pretrain["print_freq"]),
+        )
+        torch.save(
+            {
+                "state_dict": model.state_dict(),
+                "model_index": index,
+                "test_top1": accuracy,
+            },
+            final_path,
+        )
+        print(f"[train_dance_models] model={index} top1={accuracy:.2f}")
+
+
+if __name__ == "__main__":
+    main()

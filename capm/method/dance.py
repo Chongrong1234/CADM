@@ -1,0 +1,238 @@
+"""DANCE: Dual-View Distribution Alignment for Dataset Condensation."""
+
+import json
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+from model.embedder_pool import EmbedderPool
+from model.nets import get_net
+from registry import register_method
+
+from .base import BaseDistiller
+from .common import init_syn_from_real, real_batch_per_class
+from .gradient_matching import SiameseDiffAugment
+from .idc import MultiFormation
+
+
+def _checkpoint_state(path: Path) -> dict:
+    state = torch.load(path, map_location="cpu", weights_only=True)
+    if "state_dict" not in state:
+        raise ValueError(f"DANCE checkpoint 缺少 state_dict：{path}")
+    return state["state_dict"]
+
+
+class DANCEModelPool:
+    """Load DANCE initial/final model pairs and form interval encoders."""
+
+    def __init__(
+        self,
+        directory: str,
+        count: int,
+        model: str,
+        channel: int,
+        num_classes: int,
+        im_size: tuple[int, int],
+        device: str,
+    ):
+        if count <= 0:
+            raise ValueError("DANCE pretrain.num_models must be positive")
+        self.directory = Path(directory)
+        self.device = torch.device(device)
+        self.initial_states = []
+        self.final_states = []
+        for index in range(count):
+            initial_path = self.directory / f"premodel{index}_init.pt"
+            final_path = self.directory / f"premodel{index}_trained.pt"
+            if not initial_path.exists() or not final_path.exists():
+                raise FileNotFoundError(
+                    f"DANCE 缺少预训练模型对：{initial_path} / {final_path}"
+                )
+            self.initial_states.append(_checkpoint_state(initial_path))
+            self.final_states.append(_checkpoint_state(final_path))
+        self.model = model
+        self.channel = channel
+        self.num_classes = num_classes
+        self.im_size = im_size
+
+    def _new_model(self) -> nn.Module:
+        return get_net(
+            self.model, self.channel, self.num_classes, self.im_size
+        ).to(self.device).eval()
+
+    def sample(self, generator: torch.Generator) -> tuple[nn.Module, nn.Module, int, float]:
+        index = int(torch.randint(len(self.initial_states), (), generator=generator))
+        alpha = float(torch.rand((), generator=generator))
+        interval = self._new_model()
+        final = self._new_model()
+        initial_state = self.initial_states[index]
+        final_state = self.final_states[index]
+        mixed_state = {}
+        for name, initial_value in initial_state.items():
+            final_value = final_state[name]
+            mixed_state[name] = (
+                alpha * initial_value + (1.0 - alpha) * final_value
+                if initial_value.is_floating_point()
+                else final_value
+            )
+        interval.load_state_dict(mixed_state)
+        final.load_state_dict(final_state)
+        interval.requires_grad_(False)
+        final.requires_grad_(False)
+        return interval, final, index, alpha
+
+
+class DANCEDistiller(BaseDistiller):
+    """DANCE inner-class interval matching and inter-class calibration."""
+
+    def __init__(self, args, dst_train, dst_test, device):
+        super().__init__(args, dst_train, dst_test, device)
+        info = self.cfg["dataset_info"]
+        self.channel = int(info["channel"])
+        self.num_classes = int(info["num_classes"])
+        self.im_size = tuple(info["im_size"])
+        self.ipc = int(self.cfg["ipc"])
+        self.dcfg = self.cfg["distill"]
+        self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.calibration_steps = int(self.cfg["calibration_steps"])
+        if self.calibration_steps <= 0:
+            raise ValueError("DANCE calibration_steps must be positive")
+        pretrain = self.cfg["pretrain"]
+        self.model_pool = DANCEModelPool(
+            pretrain["dir"],
+            int(pretrain["num_models"]),
+            self.cfg["model"],
+            self.channel,
+            self.num_classes,
+            self.im_size,
+            device,
+        )
+        self.decoder = MultiFormation(
+            int(self.cfg["factor"]),
+            str(self.cfg["decode_type"]),
+            self.im_size,
+            float(self.cfg["decoder_pad_value"]),
+            self.generator,
+        )
+        self.augment = SiameseDiffAugment(
+            str(self.cfg["dsa_strategy"]),
+            int(self.cfg["dsa_pad"]),
+            self.generator,
+        )
+
+    def _synthetic_class(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+        class_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        decoded, decoded_labels = self.decoder.decode(
+            images[labels == class_idx],
+            labels[labels == class_idx],
+            int(self.cfg["batch_syn_max"]),
+        )
+        return self.decoder.subsample(
+            decoded, decoded_labels, int(self.cfg["batch_syn_max"]))
+
+    def _expanded_artifact(
+        self, images: torch.Tensor, labels: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        data = []
+        targets = []
+        for class_idx in range(self.num_classes):
+            decoded, decoded_labels = self.decoder.decode(
+                images[labels == class_idx], labels[labels == class_idx], bound=-1)
+            data.append(decoded)
+            targets.append(decoded_labels)
+        return torch.cat(data).detach().cpu(), torch.cat(targets).detach().cpu()
+
+    def distill(self):
+        images, labels = init_syn_from_real(
+            self.dst_train,
+            self.num_classes,
+            self.ipc,
+            self.channel,
+            self.im_size,
+            generator=self.generator,
+        )
+        images = nn.Parameter(images.to(self.device))
+        labels = labels.to(self.device)
+        optimizer = torch.optim.SGD(
+            [images],
+            lr=float(self.dcfg["image_lr"]),
+            momentum=float(self.dcfg["image_momentum"]),
+        )
+        history = []
+        for iteration in range(1, int(self.dcfg["iterations"]) + 1):
+            interval_model, final_model, model_index, alpha = self.model_pool.sample(self.generator)
+            real_by_class = real_batch_per_class(
+                self.dst_train,
+                self.num_classes,
+                int(self.dcfg["batch_real_per_class"]),
+                generator=self.generator,
+            )
+            inner_losses = []
+            for class_idx in range(self.num_classes):
+                real_images = real_by_class[class_idx].to(self.device)
+                synthetic_images, _ = self._synthetic_class(images, labels, class_idx)
+                params = self.augment.sample(*self.im_size)
+                real_images = self.augment.apply(real_images, params)
+                synthetic_images = self.augment.apply(synthetic_images, params)
+                optimizer.zero_grad(set_to_none=True)
+                real_features = EmbedderPool.forward_embed(interval_model, real_images).detach()
+                synthetic_features = EmbedderPool.forward_embed(interval_model, synthetic_images)
+                loss = (
+                    real_features.mean(dim=0) - synthetic_features.mean(dim=0)
+                ).pow(2).sum()
+                loss.backward()
+                optimizer.step()
+                inner_losses.append(float(loss.detach()))
+
+            calibration_losses = []
+            for _ in range(self.calibration_steps):
+                for class_idx in range(self.num_classes):
+                    synthetic_images, synthetic_labels = self._synthetic_class(
+                        images, labels, class_idx)
+                    params = self.augment.sample(*self.im_size)
+                    optimizer.zero_grad(set_to_none=True)
+                    loss = F.cross_entropy(
+                        final_model(self.augment.apply(synthetic_images, params)),
+                        synthetic_labels,
+                    )
+                    loss.backward()
+                    optimizer.step()
+                    calibration_losses.append(float(loss.detach()))
+
+            record = {
+                "iter": iteration,
+                "loss": sum(inner_losses) / self.num_classes,
+                "calibration": sum(calibration_losses) / len(calibration_losses),
+                "premodel": model_index,
+                "alpha": alpha,
+            }
+            history.append(record)
+            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                print(
+                    f"[dance {iteration}/{self.dcfg['iterations']}] "
+                    f"loss={record['loss']:.4f} calibration={record['calibration']:.4f}"
+                )
+
+        output_images, output_labels = self._expanded_artifact(images, labels)
+        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+            json.dump(history, file, ensure_ascii=False, indent=1)
+        return {
+            "images": output_images,
+            "labels": output_labels,
+            "info": {
+                "final_loss": history[-1]["loss"],
+                "iterations": int(self.dcfg["iterations"]),
+                "expanded_samples": int(output_images.shape[0]),
+            },
+        }
+
+
+@register_method("dance", "distiller")
+class DANCE(DANCEDistiller):
+    """Registered DANCE entrypoint."""
