@@ -19,7 +19,8 @@ def test_method_registry_loads_the_active_implementations():
 
 def test_project_layout_files_exist():
     expected = [
-        "method/capm_cifar10_ipc10.yaml",
+        "config/methods/capm_cifar10_ipc10.yaml",
+        "config/methods/capm_debug_cifar10.yaml",
         "dataset/data.py",
         "loss/capm.py",
         "loss/optimal_transport.py",
@@ -33,6 +34,7 @@ def test_project_layout_files_exist():
         "utils/capm_targets.py",
         "utils/seed.py",
         "scripts/run_capm.py",
+        "scripts/plot_loss_curve.py",
         "scripts/train_checkpoint_pool.py",
         "scripts/evaluate_synthetic.py",
         "scripts/run_method.py",

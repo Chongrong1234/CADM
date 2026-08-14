@@ -1,7 +1,7 @@
 """Train each architecture and save the configured epoch checkpoints.
 
 用法：
-    python scripts/train_checkpoint_pool.py --config method/capm_cifar10_ipc10.yaml --archs all
+    python scripts/train_checkpoint_pool.py --config config/methods/capm_cifar10_ipc10.yaml --archs all
 """
 
 import argparse
@@ -20,7 +20,7 @@ from utils.seed import set_seeds
 def parse_args():
     p = argparse.ArgumentParser(description="CAPM checkpoint 池训练")
     p.add_argument("--config", required=True,
-                   help="配方路径，如 method/capm_cifar10_ipc10.yaml")
+                   help="配方路径，如 config/methods/capm_cifar10_ipc10.yaml")
     p.add_argument("--archs", nargs="+", default=["all"],
                        help="要训练的架构名单，'all' 表示 config 中 pool.archs 全部")
     p.add_argument("--epochs", type=int, default=None, help="覆盖 config 的 embedder_train.epochs")

@@ -8,10 +8,10 @@
 
 ```text
 capm/
-├── config/methods/               # 对照基线默认配置
+├── config/methods/               # CAPM 配方和基线方法配置
 ├── dataset/                      # 真实数据加载
 ├── loss/                         # CAPM 与 OT 损失
-├── method/                       # CAPM 主方法、CAPM 配方和基线方法
+├── method/                       # CAPM 主方法和基线方法
 ├── model/                        # 网络定义与 checkpoint 视角池
 ├── registry/                     # 基线方法注册表
 ├── scripts/                      # 数据准备、训练、蒸馏、评测入口
@@ -25,19 +25,57 @@ capm/
 cd capm
 
 python scripts/train_checkpoint_pool.py \
-  --config method/capm_cifar10_ipc10.yaml \
+  --config config/methods/capm_cifar10_ipc10.yaml \
   --archs all \
   --device cuda
 
 python scripts/run_capm.py \
-  --config method/capm_cifar10_ipc10.yaml \
+  --config config/methods/capm_cifar10_ipc10.yaml \
   --device cuda
 
 python scripts/evaluate_synthetic.py \
-  --config method/capm_cifar10_ipc10.yaml \
+  --config config/methods/capm_cifar10_ipc10.yaml \
   --syn checkpoints/distill/CIFAR10_ipc10/syn_final.pt \
   --archs ConvNet3 VGG11 ResNet18 \
   --device cuda
+```
+
+快速本地调试只跑 10 次蒸馏，并画 loss 曲线：
+
+```bash
+cd capm
+
+python scripts/run_capm.py \
+  --config config/methods/capm_debug_cifar10.yaml \
+  --run-name debug_single_fp32 \
+  --device cpu
+
+python scripts/plot_loss_curve.py \
+  --history checkpoints/distill/debug_single_fp32/history.json \
+  --out checkpoints/distill/debug_single_fp32/loss_curve.png
+```
+
+CUDA 混合精度：
+
+```bash
+python scripts/run_capm.py \
+  --config config/methods/capm_cifar10_ipc10.yaml \
+  --device cuda \
+  --amp
+```
+
+DDP 需要至少 2 个进程；CUDA 多卡时默认用 NCCL，CPU 调试时显式用 gloo：
+
+```bash
+python -m torch.distributed.run \
+  --nproc_per_node=2 \
+  --master_addr=127.0.0.1 \
+  --master_port=29571 \
+  scripts/run_capm.py \
+  --config config/methods/capm_cifar10_ipc10.yaml \
+  --device cuda \
+  --amp \
+  --distributed
 ```
 
 ## 基线运行
@@ -52,6 +90,7 @@ python scripts/run_method.py --method dm --device cuda
 ```bash
 cd capm
 pytest -q tests
+pytest -q tests/test_capm.py
 ```
 
 ## 工程原则

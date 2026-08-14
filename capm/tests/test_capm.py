@@ -1,6 +1,13 @@
 """CAPM end-to-end smoke test with explicit checkpoint files."""
 
+import json
+import socket
+from pathlib import Path
+
+import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from torch.utils.data import TensorDataset
 
 from method.capm import CAPMDistiller
@@ -19,16 +26,26 @@ def _dataset() -> TensorDataset:
 
 
 def _pool(tmp_path) -> EmbedderPool:
-    checkpoint_root = tmp_path / "embedders" / "Tiny"
-    checkpoint_root.mkdir(parents=True)
+    _write_pool_checkpoints(tmp_path)
+    return _load_pool(tmp_path)
+
+
+def _write_pool_checkpoints(root) -> None:
+    root = Path(root)
+    checkpoint_root = root / "embedders" / "Tiny"
+    checkpoint_root.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(7)
     net = get_net("MLP", channel=3, num_classes=2, im_size=(32, 32))
     for epoch in (1, 2):
         torch.save({"state_dict": net.state_dict()}, checkpoint_root / f"MLP_epoch{epoch}.pt")
+
+
+def _load_pool(root) -> EmbedderPool:
+    root = Path(root)
     return EmbedderPool(
         ["MLP"],
         [1, 2],
-        str(tmp_path / "embedders"),
+        str(root / "embedders"),
         "Tiny",
         channel=3,
         num_classes=2,
@@ -37,10 +54,9 @@ def _pool(tmp_path) -> EmbedderPool:
     )
 
 
-def test_capm_smoke(tmp_path):
-    dataset = _dataset()
-    pool = _pool(tmp_path)
-    targets = precompute_targets(
+def _targets(root, dataset, pool):
+    root = Path(root)
+    return precompute_targets(
         pool,
         dataset,
         num_classes=2,
@@ -48,9 +64,68 @@ def test_capm_smoke(tmp_path):
         batch_size=4,
         kmeans_iterations=3,
         seed=0,
-        cache_path=str(tmp_path / "prototypes.pt"),
+        cache_path=str(root / "prototypes.pt"),
         dataset_name="Tiny",
     )
+
+
+def _cfg(iterations: int = 2) -> dict:
+    return {
+        "seed": 0,
+        "ipc": 2,
+        "lambda_np": 1.0,
+        "initialization": {
+            "target_arch": "MLP",
+            "target_checkpoint_epoch": 1,
+        },
+        "distill": {
+            "iterations": iterations,
+            "image_lr": 0.1,
+            "log_interval": 1,
+            "save_interval": iterations,
+        },
+    }
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _ddp_worker(rank: int, world_size: int, root: str, init_method: str) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        rank=rank,
+        world_size=world_size,
+        init_method=init_method,
+    )
+    try:
+        dataset = _dataset()
+        pool = _load_pool(root)
+        targets = _targets(root, dataset, pool)
+        distiller = CAPMDistiller(
+            _cfg(iterations=3),
+            pool,
+            targets,
+            dataset,
+            channel=3,
+            num_classes=2,
+            im_size=(32, 32),
+            device="cpu",
+            distributed=True,
+            rank=rank,
+            world_size=world_size,
+        )
+        distiller.run(str(Path(root) / "ddp_run"))
+    finally:
+        dist.destroy_process_group()
+
+
+def test_capm_smoke(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
     cached_targets = precompute_targets(
         pool,
         dataset,
@@ -63,21 +138,7 @@ def test_capm_smoke(tmp_path):
         dataset_name="Tiny",
     )
     assert cached_targets["key"] == targets["key"]
-    cfg = {
-        "seed": 0,
-        "ipc": 2,
-        "lambda_np": 1.0,
-        "initialization": {
-            "target_arch": "MLP",
-            "target_checkpoint_epoch": 1,
-        },
-        "distill": {
-            "iterations": 2,
-            "image_lr": 0.1,
-            "log_interval": 1,
-            "save_interval": 2,
-        },
-    }
+    cfg = _cfg()
     distiller = CAPMDistiller(
         cfg,
         pool,
@@ -107,3 +168,49 @@ def test_capm_smoke(tmp_path):
     artifact = torch.load(final_path, map_location="cpu", weights_only=True)
     assert artifact["images"].shape == (4, 3, 32, 32)
     assert artifact["labels"].tolist() == [0, 0, 1, 1]
+
+
+@pytest.mark.skipif(not dist.is_available(), reason="torch.distributed unavailable")
+def test_capm_ddp_matches_single_process(tmp_path):
+    _write_pool_checkpoints(tmp_path)
+    dataset = _dataset()
+    pool = _load_pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    single = CAPMDistiller(
+        _cfg(iterations=3),
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    _, single_history = single.run(str(tmp_path / "single_run"))
+
+    world_size = 2
+    init_method = f"tcp://127.0.0.1:{_free_port()}"
+    mp.spawn(
+        _ddp_worker,
+        args=(world_size, str(tmp_path), init_method),
+        nprocs=world_size,
+        join=True,
+    )
+
+    with open(tmp_path / "ddp_run" / "history.json", encoding="utf-8") as file:
+        ddp_history = json.load(file)
+    ddp_artifact = torch.load(
+        tmp_path / "ddp_run" / "syn_final.pt",
+        map_location="cpu",
+        weights_only=True,
+    )
+
+    single_losses = torch.tensor([item["loss"] for item in single_history])
+    ddp_losses = torch.tensor([item["loss"] for item in ddp_history])
+    torch.testing.assert_close(ddp_losses, single_losses, rtol=1e-6, atol=1e-6)
+    torch.testing.assert_close(
+        ddp_artifact["images"],
+        single.S.detach().cpu(),
+        rtol=1e-6,
+        atol=1e-6,
+    )

@@ -1,7 +1,7 @@
 """合成数据评测入口：加载 .pt → 在给定架构上按 DeepCore SGD 配方训练 → 真实测试集 top1。
 
 用法：
-    python scripts/evaluate_synthetic.py --config method/capm_cifar10_ipc10.yaml \
+    python scripts/evaluate_synthetic.py --config config/methods/capm_cifar10_ipc10.yaml \
         --syn checkpoints/distill/CIFAR10_ipc10/syn_final.pt --archs ConvNet3 VGG11 --epochs 200
 """
 
