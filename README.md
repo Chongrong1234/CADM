@@ -40,6 +40,22 @@ python scripts/evaluate_synthetic.py \
   --device cuda
 ```
 
+当前 CIFAR-10 真实验推荐使用 ResNet50 只做合成图初始化、6 架构池继续做
+CAPM 匹配的配方：
+
+```bash
+cd capm
+
+bash scripts/launch_cifar10_capm_resnet50_init.sh
+
+bash scripts/evaluate_cifar10_capm_split.sh
+```
+
+默认运行名为 `cifar10_ipc10_capm_6arch_resnet50init_seed42_amp_ddp2`。脚本会先校验
+6 架构 checkpoint 池和 `ResNet50_epoch200.pt`，然后再启动双卡 DDP。产物、日志和缓存
+默认写到 `/root/autodl-tmp/CADM_checkpoints`、`/root/autodl-tmp/CADM_logs` 和
+`/root/autodl-tmp/CADM_cache`，避免占用系统盘。
+
 快速本地调试只跑 10 次蒸馏，并画 loss 曲线：
 
 ```bash

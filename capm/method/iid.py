@@ -111,9 +111,8 @@ class IIDDistiller(IDMDistiller):
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images = images[labels == class_idx]
-                params = self.augment.sample(*self.im_size)
-                real_images = self.augment.apply(real_images, params)
-                synthetic_images = self.augment.apply(synthetic_images, params)
+                real_images, synthetic_images = self._augment_pair(
+                    real_images, synthetic_images)
                 real_images = self._easy_real_subset(
                     matching_networks[0], real_images, class_idx)
 
@@ -162,6 +161,7 @@ class IIDDistiller(IDMDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
         )
         return nn.Parameter(images.to(self.device)), labels.to(self.device)
 

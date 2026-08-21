@@ -1,44 +1,51 @@
 # DSDM: Diversified Semantic Distribution Matching for Dataset Distillation
 dataset: CIFAR10
 data_path: /root/autodl-tmp
+normalization: dm_official
 seed: 42
 
 ipc: 10
-model: ConvNet3
+model: ConvNet
+init: noise
 factor: 2
-decode_type: multi
+decode_type: single
 decoder_pad_value: 0.0
-batch_syn_max: 128
+batch_syn_max: 256
 metric: mse
-cov_weight: 1.0
-smooth_start_iteration: 50
-smooth_factor: 0.9
-history_prototype_weight: 1.0
+cov_weight: 50.0
+smooth_start_iteration: 2000
+smooth_factor: 0.99
+history_prototype_weight: 0.2
+dsa: true
 dsa_strategy: color_crop_cutout_flip_scale_rotate
 dsa_pad: 4
+diffaug_impl: official
 
 pool:
-  archs: [ConvNet3]
-  checkpoint_epochs: [200]
-  ckpt_dir: checkpoints/embedders
+  archs: [ConvNet]
+  checkpoint_epochs: [20]
+  ckpt_dir: checkpoints/embedders_official
 
 distill:
-  iterations: 1000
+  iterations: 10000
   image_lr: 0.1
   image_momentum: 0.5
-  batch_real_per_class: 64
+  batch_real_per_class: 256
   log_interval: 100
 
 eval:
-  epochs: 200
-  lr: 0.1
+  epochs: 1000
+  lr: 0.01
   momentum: 0.9
   weight_decay: 0.0005
-  nesterov: true
-  min_lr: 0.0001
+  nesterov: false
+  min_lr: 0.0
   batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
   print_freq: 50
-  workers: 2
+  workers: 0
 
 paths:
   checkpoint_dir: checkpoints

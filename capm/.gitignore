@@ -1,8 +1,11 @@
 __pycache__/
 .pytest_cache/
 data/
+checkpoints
 checkpoints/
+logs
 logs/
+results
 results/
 tmp_*/
 test_runs/

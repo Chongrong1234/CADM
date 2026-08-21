@@ -1,39 +1,68 @@
-# NCFM: Dataset Distillation with Neural Characteristic Function Matching
+# NCFM: Dataset Distillation with Neural Characteristic Function
 dataset: CIFAR10
 data_path: /root/autodl-tmp
+normalization: dm_official
 seed: 42
 
 ipc: 10
-model: ConvNet3
-num_frequencies: 1024
+model: ConvNet
+init: mix
+factor: 2
+decode_type: single
+decoder_pad_value: 0.0
+batch_syn_max: 100000
+image_optimizer: adamw
+image_weight_decay: 0.0
+image_scheduler: reduce_on_plateau
+image_scheduler_factor: 0.5
+image_scheduler_patience: 500
+num_frequencies: 4096
+loss_scale: 300.0
 critic_hidden_dim: 256
 critic_steps: 5
 critic_lr: 0.001
 amplitude_weight: 0.5
 phase_weight: 0.5
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+diffaug_impl: official
 
 pool:
-  archs: [ConvNet3]
-  checkpoint_epochs: [200]
-  ckpt_dir: checkpoints/embedders
+  archs: [ConvNet]
+  checkpoint_epochs: [20]
+  ckpt_dir: checkpoints/embedders_official
 
-distill:
-  iterations: 20000
-  image_lr: 1.0
-  image_momentum: 0.5
-  batch_real_per_class: 256
-  log_interval: 100
-
-eval:
-  epochs: 200
+embedder_train:
+  epochs: 20
   lr: 0.1
   momentum: 0.9
   weight_decay: 0.0005
   nesterov: true
   min_lr: 0.0001
   batch_size: 256
+  print_freq: 100
+
+distill:
+  iterations: 20000
+  image_lr: 0.01
+  image_momentum: 0.5
+  batch_real_per_class: 1024
+  log_interval: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
   print_freq: 50
-  workers: 2
+  workers: 0
 
 paths:
   checkpoint_dir: checkpoints

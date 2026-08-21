@@ -248,6 +248,7 @@ class WMDDDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)

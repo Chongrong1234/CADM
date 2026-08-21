@@ -32,9 +32,9 @@ def main():
     set_seeds(int(cfg.get("seed", 0)))
     device = args.device
 
-    info = load_dataset(cfg["dataset"], cfg["data_path"])
+    info = load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
     channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test = info
-    cfg["dataset_info"] = dataset_info(cfg["dataset"], channel, im_size, num_classes, class_names)
+    cfg["dataset_info"] = dataset_info(cfg["dataset"], channel, im_size, num_classes, class_names, mean, std)
     method_cls = get_method(args.method)
     method = method_cls(cfg, dst_train, dst_test, device)
     out_dir = method.run()

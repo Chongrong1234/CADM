@@ -1,28 +1,38 @@
-# DM：Dataset Condensation with Distribution Matching (Zhao & Bilen, WACV 2023)
+# DM：official-style Dataset Condensation with Distribution Matching
 dataset: CIFAR10
 data_path: /root/autodl-tmp
+normalization: dm_official
 seed: 42
 
 ipc: 10
-model: ConvNet3         # 每步随机初始化的嵌入网络（model.nets 注册名）
+model: ConvNet3IN
+init: real
 image_momentum: 0.5
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+diffaug_impl: official
+loss_reduction: sum
 
 distill:
-  iterations: 3000
-  image_lr: 1.0             # 官方 DM 使用 SGD 更新 S
-  batch_real_per_class: 256 # 每步每类采样的真实图像数
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256
   log_interval: 100
 
 eval:
-  epochs: 200
-  lr: 0.1
+  epochs: 1000
+  lr: 0.01
   momentum: 0.9
   weight_decay: 0.0005
-  nesterov: true
-  min_lr: 0.0001
+  nesterov: false
+  min_lr: 0.0
   batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
   print_freq: 50
-  workers: 2
+  workers: 0
 
 paths:
   checkpoint_dir: checkpoints

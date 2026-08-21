@@ -1,19 +1,23 @@
 # DREAM: Efficient Dataset Distillation by Representative Matching
 dataset: CIFAR10
 data_path: /root/autodl-tmp
+normalization: dm_official
 seed: 42
 
 ipc: 10
-model: ConvNet3
+model: ConvNet
+init: mix
 factor: 2
-decode_type: multi
+decode_type: single
 decoder_pad_value: 0.0
 batch_syn_max: 128
 metric: mse
 match_bias: false
 match_fc: false
+dsa: true
 dsa_strategy: color_crop_cutout_flip_scale_rotate
 dsa_pad: 4
+diffaug_impl: official
 network_reinit_interval: 50
 network_lr: 0.01
 network_momentum: 0.9
@@ -25,22 +29,25 @@ representative_kmeans_iterations: 10
 representative_feature_batch: 512
 
 distill:
-  iterations: 1000
-  image_lr: 0.1
+  iterations: 2000
+  image_lr: 0.005
   image_momentum: 0.5
-  batch_real_per_class: 64
+  batch_real_per_class: 128
   log_interval: 100
 
 eval:
-  epochs: 200
-  lr: 0.1
+  epochs: 1000
+  lr: 0.01
   momentum: 0.9
   weight_decay: 0.0005
-  nesterov: true
-  min_lr: 0.0001
+  nesterov: false
+  min_lr: 0.0
   batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
   print_freq: 50
-  workers: 2
+  workers: 0
 
 paths:
   checkpoint_dir: checkpoints

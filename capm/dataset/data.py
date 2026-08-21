@@ -88,6 +88,13 @@ def _load_cifar10(data_path: str):
     )
 
 
+def _load_cifar10_dm_official(data_path: str):
+    return _load_cifar(
+        tv_datasets.CIFAR10, data_path, 10,
+        mean=(0.4914, 0.4822, 0.4465), std=(0.2023, 0.1994, 0.2010),
+    )
+
+
 def _load_cifar100(data_path: str):
     return _load_cifar(
         tv_datasets.CIFAR100, data_path, 100,
@@ -140,20 +147,27 @@ _LOADERS = {
 }
 
 
-def load_dataset(name: str, data_path: str):
+def load_dataset(name: str, data_path: str, normalization: str | None = None):
     """Load one real dataset."""
     name = normalize_name(name)
+    if name == "CIFAR10" and normalization in {"dm_official", "official_dm"}:
+        resolved = resolve_data_path(name, data_path)
+        return _load_cifar10_dm_official(resolved)
     if name not in _LOADERS:
         raise ValueError(f"不支持的数据集：{name}（可选：{sorted(_LOADERS)}）")
     resolved = resolve_data_path(name, data_path)
     return _LOADERS[name](resolved)
 
 
-def dataset_info(name: str, channel: int, im_size, num_classes: int, class_names) -> dict:
-    return {
+def dataset_info(name: str, channel: int, im_size, num_classes: int, class_names, mean=None, std=None) -> dict:
+    info = {
         "dataset": name,
         "channel": channel,
         "im_size": list(im_size),
         "num_classes": num_classes,
         "class_names": list(class_names),
     }
+    if mean is not None and std is not None:
+        info["mean"] = [float(v) for v in mean]
+        info["std"] = [float(v) for v in std]
+    return info

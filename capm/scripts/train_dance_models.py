@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from dataset import load_dataset
 from model.nets import get_net
 from utils.config import load_method_config
+from utils.diffaugment import DiffAugmentParams, diff_augment_official
 from utils.evaluate import train_net
 from utils.seed import set_seeds
 
@@ -30,10 +31,20 @@ def main():
     args = parse_args()
     cfg = load_method_config("dance", user_config=args.config)
     channel, im_size, num_classes, _, _, _, dst_train, dst_test = load_dataset(
-        cfg["dataset"], cfg["data_path"])
+        cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
     pretrain = cfg["pretrain"]
     directory = pretrain["dir"]
     os.makedirs(directory, exist_ok=True)
+    augment_fn = None
+    if bool(cfg.get("dsa", False)):
+        aug_params = DiffAugmentParams()
+
+        def augment_fn(batch):
+            return diff_augment_official(
+                batch,
+                str(cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+                params=aug_params,
+            )
 
     for index in range(int(pretrain["num_models"])):
         set_seeds(int(cfg["seed"]) + index)
@@ -54,6 +65,8 @@ def main():
             min_lr=float(pretrain["min_lr"]),
             device=args.device,
             print_freq=int(pretrain["print_freq"]),
+            augment_fn=augment_fn,
+            scheduler_type=str(pretrain.get("scheduler", "cosine")),
         )
         torch.save(
             {

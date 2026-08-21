@@ -71,8 +71,48 @@ class EmbedderPool:
             self.checkpoint_epochs.index(int(checkpoint_epoch)),
         )
 
-    def sample_views(self, count: int, generator: torch.Generator) -> List[ViewKey]:
-        indices = torch.randint(len(self.views), (count,), generator=generator)
+    def epoch_view_weights(
+        self,
+        *,
+        alpha: float = 0.0,
+        floor: float = 0.0,
+    ) -> torch.Tensor:
+        """Return normalized view probabilities with equal mass per architecture."""
+        if alpha < 0.0:
+            raise ValueError("epoch weighting alpha must be non-negative")
+        if floor < 0.0:
+            raise ValueError("epoch weighting floor must be non-negative")
+        epochs = torch.as_tensor(self.checkpoint_epochs, dtype=torch.float64)
+        max_epoch = epochs.max().clamp_min(1.0)
+        checkpoint_weights = floor + (epochs / max_epoch).pow(alpha)
+        weights = checkpoint_weights.repeat(len(self.arch_names))
+        return weights / weights.sum()
+
+    def sample_views(
+        self,
+        count: int,
+        generator: torch.Generator,
+        weights: torch.Tensor | None = None,
+    ) -> List[ViewKey]:
+        if weights is None:
+            indices = torch.randint(len(self.views), (count,), generator=generator)
+        else:
+            weights = torch.as_tensor(weights, dtype=torch.float64, device="cpu")
+            if weights.shape != (len(self.views),):
+                raise ValueError(
+                    f"view weights must have shape {(len(self.views),)}, "
+                    f"got {tuple(weights.shape)}"
+                )
+            if not torch.isfinite(weights).all() or torch.any(weights < 0):
+                raise ValueError("view weights must be finite and non-negative")
+            if float(weights.sum()) <= 0.0:
+                raise ValueError("view weights must have positive sum")
+            indices = torch.multinomial(
+                weights / weights.sum(),
+                count,
+                replacement=True,
+                generator=generator,
+            )
         return [self.views[int(index)] for index in indices]
 
     @staticmethod

@@ -5,7 +5,7 @@ import torch
 
 from model.nets import get_net
 
-ARCHS = ["ConvNet3", "VGG11", "ResNet18", "MobileNetV2", "ViTTiny", "MLPMixerS"]
+ARCHS = ["ConvNet3", "ConvNet3IN", "VGG11", "ResNet18", "MobileNetV2", "ViTTiny", "MLPMixerS"]
 
 
 @pytest.mark.parametrize("name", ARCHS)

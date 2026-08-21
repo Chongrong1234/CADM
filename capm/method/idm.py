@@ -10,6 +10,7 @@ from torch import nn
 from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
+from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -28,12 +29,37 @@ class IDMDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.use_dsa = bool(self.cfg.get("dsa", True))
+        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.official_aug_params = DiffAugmentParams()
         self.augment = SiameseDiffAugment(
             str(self.cfg["dsa_strategy"]),
             int(self.cfg["dsa_pad"]),
             self.generator,
         )
         self.targets = torch.as_tensor(dst_train.targets)
+
+    def _augment_pair(
+        self,
+        real_images: torch.Tensor,
+        synthetic_images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_dsa:
+            return real_images, synthetic_images
+        if self.diffaug_impl == "official":
+            return diff_augment_official_siamese(
+                real_images,
+                synthetic_images,
+                str(self.cfg["dsa_strategy"]),
+                self.generator,
+                params=self.official_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*self.im_size)
+        return self.augment.apply(real_images, params), self.augment.apply(
+            synthetic_images, params
+        )
 
     def _new_network(self) -> tuple[nn.Module, torch.optim.Optimizer]:
         net = get_net(
@@ -135,6 +161,7 @@ class IDMDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)
@@ -168,9 +195,8 @@ class IDMDistiller(BaseDistiller):
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images = images[labels == class_idx]
-                params = self.augment.sample(*self.im_size)
-                real_images = self.augment.apply(real_images, params)
-                synthetic_images = self.augment.apply(synthetic_images, params)
+                real_images, synthetic_images = self._augment_pair(
+                    real_images, synthetic_images)
                 real_images = self._easy_real_subset(
                     matching_networks[0], real_images, class_idx)
 

@@ -8,9 +8,12 @@ from torch import nn
 
 from model.embedder_pool import EmbedderPool
 from registry import register_method
+from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
+from .gradient_matching import SiameseDiffAugment
+from .idc import MultiFormation
 
 
 class FrequencyCritic(nn.Module):
@@ -77,6 +80,21 @@ class NCFMDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.use_dsa = bool(self.cfg.get("dsa", False))
+        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.official_aug_params = DiffAugmentParams()
+        self.augment = SiameseDiffAugment(
+            str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+            int(self.cfg.get("dsa_pad", 4)),
+            self.generator,
+        )
+        self.decoder = MultiFormation(
+            int(self.cfg.get("factor", 1)),
+            str(self.cfg.get("decode_type", "single")),
+            self.im_size,
+            float(self.cfg.get("decoder_pad_value", 0.0)),
+            self.generator,
+        )
         pool = self.cfg["pool"]
         self.pool = EmbedderPool(
             pool["archs"],
@@ -90,6 +108,63 @@ class NCFMDistiller(BaseDistiller):
         )
         self.critics: dict[tuple[int, int], FrequencyCritic] = {}
         self.critic_optimizers: dict[tuple[int, int], torch.optim.Optimizer] = {}
+
+    def _augment_pair(
+        self,
+        real_images: torch.Tensor,
+        synthetic_images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_dsa:
+            return real_images, synthetic_images
+        if self.diffaug_impl == "official":
+            return diff_augment_official_siamese(
+                real_images,
+                synthetic_images,
+                str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+                self.generator,
+                params=self.official_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*self.im_size)
+        return self.augment.apply(real_images, params), self.augment.apply(
+            synthetic_images, params
+        )
+
+    def _synthetic_class(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+        class_idx: int,
+    ) -> torch.Tensor:
+        decoded, decoded_labels = self.decoder.decode(
+            images[labels == class_idx],
+            labels[labels == class_idx],
+            int(self.cfg.get("batch_syn_max", 100000)),
+        )
+        decoded, _ = self.decoder.subsample(
+            decoded,
+            decoded_labels,
+            int(self.cfg.get("batch_syn_max", 100000)),
+        )
+        return decoded
+
+    def _expanded_artifact(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        data = []
+        targets = []
+        for class_idx in range(self.num_classes):
+            decoded, decoded_labels = self.decoder.decode(
+                images[labels == class_idx],
+                labels[labels == class_idx],
+                bound=-1,
+            )
+            data.append(decoded)
+            targets.append(decoded_labels)
+        return torch.cat(data).detach().cpu(), torch.cat(targets).detach().cpu()
 
     def _critic(self, view, feature_dim: int) -> FrequencyCritic:
         critic = self.critics.get(view)
@@ -130,7 +205,7 @@ class NCFMDistiller(BaseDistiller):
             frequencies,
             float(self.cfg["amplitude_weight"]),
             float(self.cfg["phase_weight"]),
-        )
+        ) * float(self.cfg.get("loss_scale", 300.0))
 
     def distill(self):
         images, labels = init_syn_from_real(
@@ -140,14 +215,34 @@ class NCFMDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
+            factor=int(self.cfg.get("factor", 1)),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)
-        image_optimizer = torch.optim.SGD(
-            [images],
-            lr=float(self.dcfg["image_lr"]),
-            momentum=float(self.dcfg["image_momentum"]),
-        )
+        optimizer_name = str(self.cfg.get("image_optimizer", "sgd")).lower()
+        if optimizer_name == "adamw":
+            image_optimizer = torch.optim.AdamW(
+                [images],
+                lr=float(self.dcfg["image_lr"]),
+                weight_decay=float(self.cfg.get("image_weight_decay", 0.0)),
+            )
+        elif optimizer_name == "adam":
+            image_optimizer = torch.optim.Adam([images], lr=float(self.dcfg["image_lr"]))
+        else:
+            image_optimizer = torch.optim.SGD(
+                [images],
+                lr=float(self.dcfg["image_lr"]),
+                momentum=float(self.dcfg["image_momentum"]),
+            )
+        image_scheduler = None
+        if str(self.cfg.get("image_scheduler", "none")).lower() == "reduce_on_plateau":
+            image_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+                image_optimizer,
+                mode="min",
+                factor=float(self.cfg.get("image_scheduler_factor", 0.5)),
+                patience=int(self.cfg.get("image_scheduler_patience", 500)),
+            )
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             view = self.pool.sample_views(1, self.generator)[0]
@@ -159,7 +254,7 @@ class NCFMDistiller(BaseDistiller):
                 generator=self.generator,
             )
             first_real = real_by_class[0].to(self.device)
-            first_synthetic = images[labels == 0]
+            first_synthetic = self._synthetic_class(images, labels, 0)
             real_features, synthetic_features = self._class_features(
                 net, first_real, first_synthetic)
             critic = self._critic(view, real_features.shape[1])
@@ -171,7 +266,9 @@ class NCFMDistiller(BaseDistiller):
                 total = images.new_zeros(())
                 for class_idx in range(self.num_classes):
                     real_images = real_by_class[class_idx].to(self.device)
-                    synthetic_images = images[labels == class_idx].detach()
+                    synthetic_images = self._synthetic_class(images, labels, class_idx).detach()
+                    real_images, synthetic_images = self._augment_pair(
+                        real_images, synthetic_images)
                     real_features, synthetic_features = self._class_features(
                         net, real_images, synthetic_images)
                     total = total + self._discrepancy(
@@ -187,7 +284,9 @@ class NCFMDistiller(BaseDistiller):
             image_loss = images.new_zeros(())
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
-                synthetic_images = images[labels == class_idx]
+                synthetic_images = self._synthetic_class(images, labels, class_idx)
+                real_images, synthetic_images = self._augment_pair(
+                    real_images, synthetic_images)
                 real_features, synthetic_features = self._class_features(
                     net, real_images, synthetic_images)
                 image_loss = image_loss + self._discrepancy(
@@ -195,6 +294,8 @@ class NCFMDistiller(BaseDistiller):
             image_loss = image_loss / self.num_classes
             image_loss.backward()
             image_optimizer.step()
+            if image_scheduler is not None:
+                image_scheduler.step(float(image_loss.detach()))
             for parameter in critic.parameters():
                 parameter.requires_grad_(True)
 
@@ -211,14 +312,17 @@ class NCFMDistiller(BaseDistiller):
                     f"loss={record['loss']:.4f} critic={record['critic']:.4f}"
                 )
 
+        output_images, output_labels = self._expanded_artifact(images, labels)
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {
-            "images": images.detach().cpu(),
-            "labels": labels.detach().cpu(),
+            "images": output_images,
+            "labels": output_labels,
             "info": {
                 "final_loss": history[-1]["loss"],
                 "iterations": int(self.dcfg["iterations"]),
+                "stored_ipc": self.ipc,
+                "expanded_samples": int(output_images.shape[0]),
             },
         }
 
@@ -226,3 +330,8 @@ class NCFMDistiller(BaseDistiller):
 @register_method("ncfm", "distiller")
 class NCFM(NCFMDistiller):
     """Registered NCFM entrypoint."""
+
+
+@register_method("ncfm_noaug", "distiller")
+class NCFMNoAug(NCFMDistiller):
+    """Registered NCFM-without-augmentation entrypoint (dsa=false config)."""

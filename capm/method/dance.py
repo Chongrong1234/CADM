@@ -10,6 +10,11 @@ from torch import nn
 from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
+from utils.diffaugment import (
+    DiffAugmentParams,
+    diff_augment_official,
+    diff_augment_official_siamese,
+)
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -20,7 +25,7 @@ from .idc import MultiFormation
 def _checkpoint_state(path: Path) -> dict:
     state = torch.load(path, map_location="cpu", weights_only=True)
     if "state_dict" not in state:
-        raise ValueError(f"DANCE checkpoint 缺少 state_dict：{path}")
+        return state
     return state["state_dict"]
 
 
@@ -44,8 +49,8 @@ class DANCEModelPool:
         self.initial_states = []
         self.final_states = []
         for index in range(count):
-            initial_path = self.directory / f"premodel{index}_init.pt"
-            final_path = self.directory / f"premodel{index}_trained.pt"
+            initial_path = self._checkpoint_path(index, "init")
+            final_path = self._checkpoint_path(index, "trained")
             if not initial_path.exists() or not final_path.exists():
                 raise FileNotFoundError(
                     f"DANCE 缺少预训练模型对：{initial_path} / {final_path}"
@@ -56,6 +61,12 @@ class DANCEModelPool:
         self.channel = channel
         self.num_classes = num_classes
         self.im_size = im_size
+
+    def _checkpoint_path(self, index: int, suffix: str) -> Path:
+        wrapped = self.directory / f"premodel{index}_{suffix}.pt"
+        if wrapped.exists():
+            return wrapped
+        return self.directory / f"premodel{index}_{suffix}.pth.tar"
 
     def _new_model(self) -> nn.Module:
         return get_net(
@@ -96,6 +107,9 @@ class DANCEDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.use_dsa = bool(self.cfg.get("dsa", True))
+        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.official_aug_params = DiffAugmentParams()
         self.calibration_steps = int(self.cfg["calibration_steps"])
         if self.calibration_steps <= 0:
             raise ValueError("DANCE calibration_steps must be positive")
@@ -121,6 +135,44 @@ class DANCEDistiller(BaseDistiller):
             int(self.cfg["dsa_pad"]),
             self.generator,
         )
+
+    def _augment_pair(
+        self,
+        real_images: torch.Tensor,
+        synthetic_images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_dsa:
+            return real_images, synthetic_images
+        if self.diffaug_impl == "official":
+            return diff_augment_official_siamese(
+                real_images,
+                synthetic_images,
+                str(self.cfg["dsa_strategy"]),
+                self.generator,
+                params=self.official_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*self.im_size)
+        return self.augment.apply(real_images, params), self.augment.apply(
+            synthetic_images, params
+        )
+
+    def _augment_single(self, images: torch.Tensor) -> torch.Tensor:
+        if not self.use_dsa:
+            return images
+        if self.diffaug_impl == "official":
+            seed = int(torch.randint(0, 100000, (), generator=self.generator))
+            return diff_augment_official(
+                images,
+                str(self.cfg["dsa_strategy"]),
+                seed=seed,
+                params=self.official_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*self.im_size)
+        return self.augment.apply(images, params)
 
     def _synthetic_class(
         self,
@@ -156,6 +208,8 @@ class DANCEDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
+            factor=int(self.cfg.get("factor", 1)),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)
@@ -177,9 +231,8 @@ class DANCEDistiller(BaseDistiller):
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images, _ = self._synthetic_class(images, labels, class_idx)
-                params = self.augment.sample(*self.im_size)
-                real_images = self.augment.apply(real_images, params)
-                synthetic_images = self.augment.apply(synthetic_images, params)
+                real_images, synthetic_images = self._augment_pair(
+                    real_images, synthetic_images)
                 optimizer.zero_grad(set_to_none=True)
                 real_features = EmbedderPool.forward_embed(interval_model, real_images).detach()
                 synthetic_features = EmbedderPool.forward_embed(interval_model, synthetic_images)
@@ -195,10 +248,9 @@ class DANCEDistiller(BaseDistiller):
                 for class_idx in range(self.num_classes):
                     synthetic_images, synthetic_labels = self._synthetic_class(
                         images, labels, class_idx)
-                    params = self.augment.sample(*self.im_size)
                     optimizer.zero_grad(set_to_none=True)
                     loss = F.cross_entropy(
-                        final_model(self.augment.apply(synthetic_images, params)),
+                        final_model(self._augment_single(synthetic_images)),
                         synthetic_labels,
                     )
                     loss.backward()

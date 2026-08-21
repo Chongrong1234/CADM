@@ -19,6 +19,7 @@ EXPECTED = {
     "cafe_dsa": "distiller",
     "datadam": "distiller",
     "dm": "distiller",
+    "dm_pool_oracle_centroid": "distiller",
     "idm": "distiller",
     "m3d": "distiller",
     "dance": "distiller",

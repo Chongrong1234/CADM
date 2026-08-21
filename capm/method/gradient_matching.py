@@ -17,9 +17,11 @@ from typing import Iterable, List, Sequence
 import torch
 import torch.nn.functional as F
 from torch import nn
+from torch.utils.data import DataLoader, TensorDataset
 
 from model.nets import get_net
 from registry import register_method
+from utils.diffaugment import DiffAugmentParams, diff_augment_official
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -144,10 +146,32 @@ class GradientMatchingDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.loss_reduction = str(self.cfg.get("loss_reduction", "mean"))
+        if self.loss_reduction not in {"mean", "sum"}:
+            raise ValueError("loss_reduction must be 'mean' or 'sum'")
+        self.official_aug_params = DiffAugmentParams()
         self.augment = SiameseDiffAugment(
             str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
             int(self.cfg.get("dsa_pad", 4)),
             self.generator,
+        )
+        self._np_aug_syn: list[torch.Tensor] = []
+        self.np_reg = self._maybe_build_np_regularizer()
+
+    def _maybe_build_np_regularizer(self):
+        np_cfg = self.cfg.get("np")
+        if not np_cfg or not np_cfg.get("enabled", True):
+            return None
+        from .np_regularizer import build_np_regularizer
+
+        return build_np_regularizer(
+            np_cfg,
+            self.dst_train,
+            self.channel,
+            self.num_classes,
+            self.im_size,
+            str(self.device),
         )
 
     def _new_network(self) -> nn.Module:
@@ -160,9 +184,24 @@ class GradientMatchingDistiller(BaseDistiller):
         synthetic_images: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.use_dsa:
-            return real_images, synthetic_images
-        params = self.augment.sample(*real_images.shape[-2:])
-        return self.augment.apply(real_images, params), self.augment.apply(synthetic_images, params)
+            pair = (real_images, synthetic_images)
+        elif self.diffaug_impl == "official":
+            seed = int(torch.randint(0, 100000, (), generator=self.generator))
+            strategy = str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate"))
+            pair = (
+                diff_augment_official(real_images, strategy, seed=seed, params=self.official_aug_params),
+                diff_augment_official(synthetic_images, strategy, seed=seed, params=self.official_aug_params),
+            )
+        elif self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        else:
+            params = self.augment.sample(*real_images.shape[-2:])
+            pair = self.augment.apply(real_images, params), self.augment.apply(synthetic_images, params)
+        if self.np_reg is not None:
+            # Keep the exact augmented synthetic view so the NP branch matches
+            # the main loss on the same transformed batch (repo convention).
+            self._np_aug_syn.append(pair[1])
+        return pair
 
     def _classwise_gradient_loss(
         self,
@@ -186,7 +225,7 @@ class GradientMatchingDistiller(BaseDistiller):
             syn_grads = torch.autograd.grad(
                 F.cross_entropy(net(synthetic), syn_labels), params, create_graph=True)
             loss = loss + _gradient_distance(syn_grads, real_grads)
-        return loss / self.num_classes
+        return loss / self.num_classes if self.loss_reduction == "mean" else loss
 
     def _collective_gradient_loss(
         self,
@@ -226,28 +265,100 @@ class GradientMatchingDistiller(BaseDistiller):
         images: torch.Tensor,
         labels: torch.Tensor,
     ) -> None:
-        for _ in range(int(self.cfg.get("student_steps", 1))):
-            optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(net(images.detach()), labels)
-            loss.backward()
-            optimizer.step()
+        train_set = TensorDataset(images.detach(), labels.detach())
+        train_loader = DataLoader(
+            train_set,
+            batch_size=int(self.cfg.get("batch_train", 256)),
+            shuffle=True,
+            num_workers=0,
+        )
+        for _ in range(int(self.cfg.get("inner_loop", self.cfg.get("student_steps", 1)))):
+            for batch_images, batch_labels in train_loader:
+                batch_images = batch_images.to(self.device)
+                batch_labels = batch_labels.to(self.device)
+                if self.use_dsa and self.diffaug_impl == "official":
+                    batch_images = diff_augment_official(
+                        batch_images,
+                        str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+                        params=self.official_aug_params,
+                    )
+                optimizer.zero_grad(set_to_none=True)
+                loss = F.cross_entropy(net(batch_images), batch_labels)
+                loss.backward()
+                optimizer.step()
 
-    def distill(self):
-        images, labels = init_syn_from_real(
-            self.dst_train,
-            self.num_classes,
-            self.ipc,
-            self.channel,
-            self.im_size,
-            generator=self.generator,
-        )
-        images = nn.Parameter(images.to(self.device))
-        labels = labels.to(self.device)
-        image_optimizer = torch.optim.SGD(
-            [images],
-            lr=float(self.dcfg["image_lr"]),
-            momentum=float(self.cfg.get("image_momentum", 0.5)),
-        )
+    def _distill_official_loop(
+        self,
+        images: nn.Parameter,
+        labels: torch.Tensor,
+        image_optimizer: torch.optim.Optimizer,
+    ) -> list[dict]:
+        criterion_history = []
+        outer_loop = int(self.cfg.get("outer_loop", 1))
+        if outer_loop <= 0:
+            raise ValueError("outer_loop must be positive")
+
+        for iteration in range(1, int(self.dcfg["iterations"]) + 1):
+            net = self._new_network()
+            net_optimizer = torch.optim.SGD(
+                net.parameters(),
+                lr=float(self.cfg.get("student_lr", 0.01)),
+                momentum=float(self.cfg.get("student_momentum", 0.0)),
+            )
+            loss_sum = 0.0
+            latest_mode = "classwise"
+            for outer_idx in range(outer_loop):
+                real_by_class = real_batch_per_class(
+                    self.dst_train,
+                    self.num_classes,
+                    int(self.dcfg["batch_real_per_class"]),
+                    generator=self.generator,
+                )
+                image_optimizer.zero_grad(set_to_none=True)
+                self._np_aug_syn = []
+                classwise = self._use_classwise_warmup(iteration, outer_idx + 1)
+                loss = (
+                    self._classwise_gradient_loss(net, images, labels, real_by_class)
+                    if classwise
+                    else self._collective_gradient_loss(net, images, labels, real_by_class)
+                )
+                main_loss_value = float(loss.detach())
+                if self.np_reg is not None and self._np_aug_syn:
+                    aug_syn = torch.cat(self._np_aug_syn)
+                    loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
+                loss.backward()
+                image_optimizer.step()
+                if self.np_reg is not None:
+                    self.np_reg.finish_step(main_loss_value)
+                loss_sum += float(loss.detach())
+                latest_mode = "classwise" if classwise else "collective"
+
+                if outer_idx == outer_loop - 1:
+                    break
+                self._train_network_on_synthetic(net, net_optimizer, images, labels)
+
+            record = {
+                "iter": iteration,
+                "loss": loss_sum / outer_loop,
+                "mode": latest_mode,
+                "outer_loop": outer_loop,
+                "inner_loop": int(self.cfg.get("inner_loop", self.cfg.get("student_steps", 1))),
+            }
+            criterion_history.append(record)
+            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                print(
+                    f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
+                    f"loss={record['loss']:.4f} mode={record['mode']} "
+                    f"outer={record['outer_loop']} inner={record['inner_loop']}"
+                )
+        return criterion_history
+
+    def _distill_legacy_loop(
+        self,
+        images: nn.Parameter,
+        labels: torch.Tensor,
+        image_optimizer: torch.optim.Optimizer,
+    ) -> list[dict]:
         reinit_interval = int(self.cfg.get("network_reinit_interval", 1))
         if reinit_interval <= 0:
             raise ValueError("network_reinit_interval 必须为正数")
@@ -271,14 +382,21 @@ class GradientMatchingDistiller(BaseDistiller):
                 generator=self.generator,
             )
             image_optimizer.zero_grad(set_to_none=True)
+            self._np_aug_syn = []
             classwise = self._use_classwise_warmup(iteration, inner_step)
             loss = (
                 self._classwise_gradient_loss(net, images, labels, real_by_class)
                 if classwise
                 else self._collective_gradient_loss(net, images, labels, real_by_class)
             )
+            main_loss_value = float(loss.detach())
+            if self.np_reg is not None and self._np_aug_syn:
+                aug_syn = torch.cat(self._np_aug_syn)
+                loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
             loss.backward()
             image_optimizer.step()
+            if self.np_reg is not None:
+                self.np_reg.finish_step(main_loss_value)
             self._train_network_on_synthetic(net, net_optimizer, images, labels)
 
             record = {
@@ -292,6 +410,29 @@ class GradientMatchingDistiller(BaseDistiller):
                     f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                     f"loss={record['loss']:.4f} mode={record['mode']}"
                 )
+        return history
+
+    def distill(self):
+        images, labels = init_syn_from_real(
+            self.dst_train,
+            self.num_classes,
+            self.ipc,
+            self.channel,
+            self.im_size,
+            generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
+        )
+        images = nn.Parameter(images.to(self.device))
+        labels = labels.to(self.device)
+        image_optimizer = torch.optim.SGD(
+            [images],
+            lr=float(self.dcfg["image_lr"]),
+            momentum=float(self.cfg.get("image_momentum", 0.5)),
+        )
+        if bool(self.cfg.get("official_loop", False)):
+            history = self._distill_official_loop(images, labels, image_optimizer)
+        else:
+            history = self._distill_legacy_loop(images, labels, image_optimizer)
 
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)

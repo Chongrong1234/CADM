@@ -3,3 +3,4 @@ torchvision>=0.15
 pyyaml
 pytest
 matplotlib
+tensorboard>=2.21

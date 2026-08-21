@@ -23,6 +23,9 @@ def parse_args():
     p.add_argument("--syn", required=True, help="合成数据 .pt 路径（distill 产物）")
     p.add_argument("--archs", nargs="+", default=None, help="评测架构，默认 [ConvNet3]")
     p.add_argument("--epochs", type=int, default=None, help="覆盖 config 的 eval.epochs")
+    p.add_argument("--repeats", type=int, default=None, help="覆盖 config 的 eval.repeats")
+    p.add_argument("--seed", type=int, default=None, help="覆盖 config.seed")
+    p.add_argument("--json-path", default=None, help="覆盖评测 JSON 输出路径")
     p.add_argument("--device", default="cuda")
     return p.parse_args()
 
@@ -30,15 +33,19 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = load_recipe_config(args.config)
-    set_seeds(int(cfg["seed"]))
+    seed = args.seed if args.seed is not None else int(cfg["seed"])
+    set_seeds(seed)
     device = args.device
     channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test = \
-        load_dataset(cfg["dataset"], cfg["data_path"])
+        load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
 
     ecfg = cfg["eval"]
     archs = args.archs or ["ConvNet3"]
     syn_stem = os.path.splitext(os.path.basename(args.syn))[0]
-    json_path = os.path.join(cfg["paths"]["log_dir"], f"eval_{cfg['dataset']}_{syn_stem}.json")
+    json_path = args.json_path or os.path.join(
+        cfg["paths"]["log_dir"],
+        f"eval_{cfg['dataset']}_{syn_stem}.json",
+    )
     evaluate_syn(
         args.syn, archs, dst_test,
         channel=channel, num_classes=num_classes, im_size=im_size,
@@ -46,8 +53,14 @@ def main():
         lr=float(ecfg["lr"]), momentum=float(ecfg["momentum"]),
         weight_decay=float(ecfg["weight_decay"]), nesterov=bool(ecfg["nesterov"]),
         min_lr=float(ecfg["min_lr"]), device=device,
-        print_freq=int(ecfg.get("print_freq", 50)), seed=int(cfg.get("seed", 0)),
-        num_workers=int(ecfg["workers"]), json_path=json_path)
+        print_freq=int(ecfg.get("print_freq", 50)), seed=seed,
+        num_workers=int(ecfg["workers"]), json_path=json_path,
+        repeats=args.repeats or int(ecfg.get("repeats", 1)),
+        augment_train=bool(ecfg.get("augment_train", False)),
+        dsa_strategy=str(cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+        dsa=bool(cfg.get("dsa", False)),
+        diffaug_impl=str(cfg.get("diffaug_impl", "local")),
+        scheduler_type=str(ecfg.get("scheduler", "cosine")))
 
 
 if __name__ == "__main__":

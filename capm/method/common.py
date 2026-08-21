@@ -4,12 +4,15 @@ from typing import Dict, Optional, Tuple
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 
 # 统一用 EmbedderPool.forward_embed（embedding_recorder 机制，保留输入梯度通路）
 forward_embed = EmbedderPool.forward_embed
+
+_REAL_CLASS_TENSOR_CACHE: Dict[tuple[int, str, int], list[torch.Tensor]] = {}
 
 
 def fresh_net(name: str, channel: int, num_classes: int, im_size, device: str) -> nn.Module:
@@ -20,9 +23,46 @@ def fresh_net(name: str, channel: int, num_classes: int, im_size, device: str) -
     return net.to(device)
 
 
-def real_batch_per_class(dst_train, num_classes: int, batch_size: int,
-                         generator: Optional[torch.Generator] = None) -> Dict[int, torch.Tensor]:
+def _class_tensor_cache(dst_train, num_classes: int, device=None) -> list[torch.Tensor]:
+    cache_device = str(torch.device(device)) if device is not None else "cpu"
+    key = (id(dst_train), cache_device, num_classes)
+    cached = _REAL_CLASS_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    targets = torch.as_tensor(dst_train.targets)
+    class_tensors: list[torch.Tensor] = []
+    for c in range(num_classes):
+        idx = torch.nonzero(targets == c).flatten()
+        if len(idx) == 0:
+            raise ValueError(f"类别 {c} 在训练集中没有样本")
+        images = torch.stack([dst_train[int(i)][0] for i in idx])
+        if device is not None:
+            images = images.to(device, non_blocking=True)
+        class_tensors.append(images)
+    _REAL_CLASS_TENSOR_CACHE[key] = class_tensors
+    return class_tensors
+
+
+def real_batch_per_class(
+    dst_train,
+    num_classes: int,
+    batch_size: int,
+    generator: Optional[torch.Generator] = None,
+    device=None,
+    use_cache: bool = True,
+) -> Dict[int, torch.Tensor]:
     """每类采样 batch_size 张真实图（不足有放回），返回 {c: images[bs,C,H,W]}。"""
+    if use_cache:
+        class_tensors = _class_tensor_cache(dst_train, num_classes, device=device)
+        out: Dict[int, torch.Tensor] = {}
+        for c, images in enumerate(class_tensors):
+            pick = torch.randint(images.shape[0], (batch_size,), generator=generator)
+            if images.device.type != "cpu":
+                pick = pick.to(images.device, non_blocking=True)
+            out[c] = images.index_select(0, pick)
+        return out
+
     targets = torch.as_tensor(dst_train.targets)
     out: Dict[int, torch.Tensor] = {}
     for c in range(num_classes):
@@ -35,13 +75,62 @@ def real_batch_per_class(dst_train, num_classes: int, batch_size: int,
 
 
 def init_syn_from_real(dst_train, num_classes: int, ipc: int, channel: int, im_size,
-                       generator: Optional[torch.Generator] = None
+                       generator: Optional[torch.Generator] = None,
+                       init: str = "real",
+                       factor: int = 1,
                        ) -> Tuple[torch.Tensor, torch.Tensor]:
-    """按类采 IPC 张真实图初始化 S（归一化像素空间），返回 (images, labels)。"""
-    # Preserve class labels when choosing real initialization images.
+    """Initialize synthetic images in normalized pixel space."""
+    if init not in {"real", "random", "noise", "mix"}:
+        raise ValueError(f"unsupported synthetic initialization: {init}")
     targets = torch.as_tensor(dst_train.targets)
     labels = torch.arange(num_classes).repeat_interleave(ipc)
+    if init == "noise":
+        return torch.randn(
+            num_classes * ipc,
+            channel,
+            *im_size,
+            generator=generator,
+        ), labels
+
     images = torch.empty(num_classes * ipc, channel, *im_size)
+    if init == "mix":
+        factor = int(factor)
+        if factor <= 0:
+            raise ValueError("mix initialization requires factor > 0")
+        height, width = im_size
+        h_base, h_rem = divmod(height, factor)
+        w_base, w_rem = divmod(width, factor)
+        for c in range(num_classes):
+            idx = torch.nonzero(targets == c).flatten()
+            if len(idx) == 0:
+                raise ValueError(f"类别 {c} 在训练集中没有样本，无法初始化 S")
+            count = ipc * factor * factor
+            if len(idx) >= count:
+                chosen = idx[torch.randperm(len(idx), generator=generator)[:count]]
+            else:
+                chosen = idx[torch.randint(len(idx), (count,), generator=generator)]
+            source = torch.stack([dst_train[int(i)][0] for i in chosen])
+            k = 0
+            h_loc = 0
+            for row in range(factor):
+                h_size = h_base + (1 if row < h_rem else 0)
+                w_loc = 0
+                for col in range(factor):
+                    w_size = w_base + (1 if col < w_rem else 0)
+                    patch = F.interpolate(
+                        source[k * ipc:(k + 1) * ipc],
+                        size=(h_size, w_size),
+                        mode="bilinear",
+                        align_corners=False,
+                    )
+                    images[c * ipc:(c + 1) * ipc, :, h_loc:h_loc + h_size,
+                           w_loc:w_loc + w_size] = patch
+                    w_loc += w_size
+                    k += 1
+                h_loc += h_size
+        return images, labels
+
+    # Preserve class labels when choosing real initialization images.
     for c in range(num_classes):
         idx = torch.nonzero(targets == c).flatten()
         if len(idx) == 0:

@@ -11,6 +11,7 @@ from torch import nn
 
 from model.nets import get_net
 from registry import register_method
+from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -70,6 +71,8 @@ class CAFEDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.official_aug_params = DiffAugmentParams()
         self.augment = SiameseDiffAugment(
             str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
             int(self.cfg.get("dsa_pad", 4)),
@@ -86,6 +89,16 @@ class CAFEDistiller(BaseDistiller):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if not self.use_dsa:
             return real_images, synthetic_images
+        if self.diffaug_impl == "official":
+            return diff_augment_official_siamese(
+                real_images,
+                synthetic_images,
+                str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+                self.generator,
+                params=self.official_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
         params = self.augment.sample(*real_images.shape[-2:])
         return self.augment.apply(real_images, params), self.augment.apply(synthetic_images, params)
 
@@ -228,6 +241,14 @@ class CAFEDistiller(BaseDistiller):
             previous_accuracy = accuracy
         return int(self.cfg["inner_max_steps"])
 
+    def _adjust_image_lr(self, image_optimizer: torch.optim.Optimizer, iteration: int) -> None:
+        lr = float(self.dcfg["image_lr"])
+        for milestone in self.cfg.get("image_lr_milestones", [1200, 1600, 1800]):
+            if iteration >= int(milestone):
+                lr *= 0.5
+        for group in image_optimizer.param_groups:
+            group["lr"] = lr
+
     def distill(self):
         images, labels = init_syn_from_real(
             self.dst_train,
@@ -236,6 +257,7 @@ class CAFEDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)
@@ -246,6 +268,7 @@ class CAFEDistiller(BaseDistiller):
         )
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
+            self._adjust_image_lr(image_optimizer, iteration)
             net = self._new_network()
             network_optimizer = torch.optim.SGD(
                 net.parameters(),

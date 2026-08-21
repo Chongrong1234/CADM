@@ -138,6 +138,14 @@ def test_capm_smoke(tmp_path):
         dataset_name="Tiny",
     )
     assert cached_targets["key"] == targets["key"]
+    for view_target in cached_targets["views"].values():
+        weights = view_target["prototype_weights"]
+        assert weights.shape == (2, 2)
+        torch.testing.assert_close(
+            weights.sum(dim=1),
+            torch.ones(2),
+        )
+        assert torch.all(weights > 0)
     cfg = _cfg()
     distiller = CAPMDistiller(
         cfg,
@@ -168,6 +176,131 @@ def test_capm_smoke(tmp_path):
     artifact = torch.load(final_path, map_location="cpu", weights_only=True)
     assert artifact["images"].shape == (4, 3, 32, 32)
     assert artifact["labels"].tolist() == [0, 0, 1, 1]
+
+
+def test_capm_accepts_external_initialization_medoids(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    cfg = _cfg()
+    external_medoids = torch.tensor([[1, 0], [9, 8]], dtype=torch.long)
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+        initialization_medoid_indices=external_medoids,
+    )
+
+    for class_idx in range(2):
+        for prototype_idx in range(2):
+            image_idx = class_idx * 2 + prototype_idx
+            dataset_idx = int(external_medoids[class_idx, prototype_idx])
+            assert torch.equal(distiller.S_init[image_idx], dataset[dataset_idx][0])
+
+
+def test_capm_clamps_images_after_optimizer_step(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    distiller = CAPMDistiller(
+        _cfg(),
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+    )
+    with torch.no_grad():
+        distiller.S.fill_(5.0)
+    distiller.S.grad = torch.zeros_like(distiller.S)
+    distiller._optimizer_step()
+    assert float(distiller.S.max()) <= 1.0
+    assert float(distiller.S.min()) >= -1.0
+
+
+def test_capm_records_balanced_np_loss(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    cfg = _cfg(iterations=2)
+    cfg["np_balance"] = {
+        "enabled": True,
+        "mode": "ema_tanh",
+        "ema_decay": 0.99,
+        "cap_multiplier": 3.0,
+        "eps": 1e-8,
+    }
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    _, history = distiller.run(str(tmp_path / "balanced_run"))
+    assert all("l_np_raw" in record for record in history)
+    assert all("np_balance_dm_ema" in record for record in history)
+    assert all(torch.isfinite(torch.tensor(record["loss"])) for record in history)
+
+
+def test_capm_soft_ot_matching_smoke(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    cfg = _cfg(iterations=2)
+    cfg.update(
+        {
+            "prototype_matching": "soft_ot",
+            "prototype_ot_epsilon": 0.5,
+            "prototype_ot_iterations": 20,
+        }
+    )
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    _, history = distiller.run(str(tmp_path / "soft_ot_run"))
+    assert len(history) == 2
+    assert all(torch.isfinite(torch.tensor(item["loss"])) for item in history)
+
+
+def test_capm_random_matching_smoke(tmp_path):
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    cfg = _cfg(iterations=2)
+    cfg["prototype_matching"] = "random"
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    _, history = distiller.run(str(tmp_path / "random_run"))
+    assert len(history) == 2
+    assert all(torch.isfinite(torch.tensor(item["loss"])) for item in history)
 
 
 @pytest.mark.skipif(not dist.is_available(), reason="torch.distributed unavailable")

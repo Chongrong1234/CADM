@@ -1,0 +1,81 @@
+# DM-first CAPM recipe: DM + auxiliary teacher-pool centroid/prototype term.
+# HDBSCAN natural variant: a single HDBSCAN call per class decides the cluster
+# count (no forced IPC=10 centroids); synthetic images are matched to a uniformly
+# sampled centroid (random, with replacement, no per-centroid quota).
+dataset: CIFAR10
+data_path: /root/autodl-tmp
+normalization: dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet3IN
+init: real
+optimizer: sgd
+image_momentum: 0.5
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+diffaug_impl: official
+loss_reduction: sum
+lambda_np: 1.0
+prototype_matching: random
+
+np_balance:
+  enabled: true
+  mode: ema_tanh
+  ema_decay: 0.99
+  cap_multiplier: 3.0
+  eps: 1.0e-8
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform
+    alpha: 0.0
+    floor: 0.0
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256
+  log_interval: 100
+  save_interval: 2000
+
+embedder_train:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
+  print_freq: 50
+  workers: 0
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  cluster_method: hdbscan_natural
+  hdbscan_min_cluster_size: 25
+  hdbscan_min_samples: 5
+  # Deterministic clustering shared by all pipeline seeds: no {seed} in path.
+  cache_path: checkpoints/cache/{dataset}_hdbscan_natural_prototypes_v1.pt
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
