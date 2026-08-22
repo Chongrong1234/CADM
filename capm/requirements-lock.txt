@@ -1,0 +1,14 @@
+# 当前实验环境（AutoDL, torch cu121）的精确快照，用于完全复现：
+#   pip install -r requirements-lock.txt
+# torch/torchvision 的 +cu121 构建需加 --index-url https://download.pytorch.org/whl/cu121
+# 日常新环境安装用 requirements.txt（下限约束）即可。
+torch==2.3.0+cu121
+torchvision==0.18.0+cu121
+numpy==2.5.2
+pyyaml==6.0.1
+pytest==9.1.1
+matplotlib==3.9.0
+tensorboard==2.21.0
+hdbscan==0.8.44
+scikit-learn==1.9.0
+pillow==10.3.0
