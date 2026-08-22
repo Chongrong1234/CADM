@@ -9,20 +9,19 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from loss.capm import (
-    ema_tanh_balanced_loss,
-    greedy_prototype_loss,
-    nearest_prototype_loss,
-    random_prototype_loss,
-    soft_weighted_prototype_loss,
-)
+from loss.capm import EmaTanhBalancer, prototype_matching_loss
 from model.embedder_pool import EmbedderPool, ViewKey
 from model.nets import get_net
 from utils.diffaugment import DiffAugmentParams, diff_augment_official
 from utils.profiling import nvtx_range
 from utils.tensorboard_logging import add_history_record, create_summary_writer
 
-from .common import init_syn_from_real, real_batch_per_class
+from .common import (
+    clamp_to_valid_range,
+    init_syn_from_real,
+    normalized_clamp_bounds,
+    real_batch_per_class,
+)
 from .gradient_matching import SiameseDiffAugment
 
 
@@ -136,9 +135,13 @@ class CAPMDistiller:
             raise ValueError("np_balance.ema_decay must be in [0, 1)")
         if self.np_cap_multiplier <= 0.0:
             raise ValueError("np_balance.cap_multiplier must be positive")
-        self.dm_ema = 0.0
-        self.np_ema = 0.0
-        self.np_ema_steps = 0
+        self.balancer = EmaTanhBalancer(
+            num_classes,
+            enabled=self.np_balance_enabled,
+            decay=self.np_ema_decay,
+            cap_multiplier=self.np_cap_multiplier,
+            eps=self.np_balance_eps,
+        )
         self.iterations = int(cfg["distill"]["iterations"])
         self.log_interval = int(cfg["distill"]["log_interval"])
         self.save_interval = int(cfg["distill"]["save_interval"])
@@ -165,13 +168,9 @@ class CAPMDistiller:
         self.world_size = dist.get_world_size() if self.distributed else int(world_size)
         self.amp_enabled = bool(amp and self.device.type == "cuda")
         self.initialization_medoid_indices = initialization_medoid_indices
-        self.image_min = None
-        self.image_max = None
-        if image_mean is not None and image_std is not None:
-            mean = torch.as_tensor(image_mean, dtype=torch.float32, device=self.device)
-            std = torch.as_tensor(image_std, dtype=torch.float32, device=self.device)
-            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
-            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            image_mean, image_std, self.device
+        )
 
         self.labels = torch.arange(num_classes).repeat_interleave(self.ipc)
         images = self._initialize_images(channel, im_size)
@@ -378,27 +377,32 @@ class CAPMDistiller:
         features = self.pool.forward_embed(self.pool.get(view), images)
         # Normalize in this view's fixed real-data coordinate system.
         features = (features - target["feature_mean"]) / target["feature_std"]
-        if self.prototype_matching == "greedy":
-            return greedy_prototype_loss(features, target["prototypes"])
-        if self.prototype_matching == "nearest":
-            return nearest_prototype_loss(features, target["prototypes"])
-        if self.prototype_matching == "random":
-            return random_prototype_loss(
-                features,
-                target["prototypes"],
-                generator=self.assignment_generator,
-            )
-        return soft_weighted_prototype_loss(
+        return prototype_matching_loss(
+            self.prototype_matching,
             features,
             target["prototypes"],
-            target["prototype_weights"],
-            entropic_regularization=self.prototype_ot_epsilon,
-            iterations=self.prototype_ot_iterations,
+            prototype_weights=target["prototype_weights"],
+            generator=self.assignment_generator,
+            ot_epsilon=self.prototype_ot_epsilon,
+            ot_iterations=self.prototype_ot_iterations,
         )
 
     @property
     def is_rank0(self) -> bool:
         return self.rank == 0
+
+    # Backward-compatible read views over the shared balancer state.
+    @property
+    def dm_ema(self) -> float:
+        return self.balancer.dm_ema
+
+    @property
+    def np_ema(self) -> float:
+        return self.balancer.np_ema
+
+    @property
+    def np_ema_steps(self) -> int:
+        return self.balancer.steps
 
     def _owns_class(self, class_idx: int) -> bool:
         return (not self.distributed) or (class_idx % self.world_size == self.rank)
@@ -410,29 +414,10 @@ class CAPMDistiller:
             loss.backward()
 
     def _balanced_np_loss(self, raw_np_loss: torch.Tensor) -> torch.Tensor:
-        if not self.np_balance_enabled or self.np_ema_steps == 0:
-            return raw_np_loss
-        return ema_tanh_balanced_loss(
-            raw_np_loss,
-            dm_ema=self.dm_ema,
-            np_ema=self.np_ema,
-            cap_multiplier=self.np_cap_multiplier,
-            eps=self.np_balance_eps,
-        )
+        return self.balancer.apply(raw_np_loss)
 
     def _update_np_ema(self, dm_total: float, np_total: float) -> None:
-        if not self.np_balance_enabled:
-            return
-        dm_mean = dm_total / self.num_classes
-        np_mean = np_total / self.num_classes
-        if self.np_ema_steps == 0:
-            self.dm_ema = dm_mean
-            self.np_ema = np_mean
-        else:
-            decay = self.np_ema_decay
-            self.dm_ema = decay * self.dm_ema + (1.0 - decay) * dm_mean
-            self.np_ema = decay * self.np_ema + (1.0 - decay) * np_mean
-        self.np_ema_steps += 1
+        self.balancer.update(dm_total, np_total)
 
     def _loss_normalizer(self) -> float:
         return float(self.num_classes) if self.loss_reduction == "mean" else 1.0
@@ -455,7 +440,7 @@ class CAPMDistiller:
             self.optimizer.step()
         if self.image_min is not None and self.image_max is not None:
             with torch.no_grad():
-                self.S.copy_(torch.maximum(torch.minimum(self.S, self.image_max), self.image_min))
+                self.S.copy_(clamp_to_valid_range(self.S, self.image_min, self.image_max))
 
     def save_syn(self, path: str, iteration: int) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)

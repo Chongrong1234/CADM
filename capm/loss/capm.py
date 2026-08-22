@@ -167,3 +167,96 @@ def soft_weighted_prototype_loss(
         + log_col_scaling.unsqueeze(0)
     )
     return (transport * cost).sum()
+
+
+MATCHING_MODES = ("greedy", "nearest", "random", "soft_ot")
+
+
+def prototype_matching_loss(
+    matching: str,
+    features: torch.Tensor,
+    prototypes: torch.Tensor,
+    prototype_weights: torch.Tensor | None = None,
+    *,
+    generator: torch.Generator | None = None,
+    ot_epsilon: float = 0.5,
+    ot_iterations: int = 50,
+) -> torch.Tensor:
+    """Dispatch to the prototype loss selected by ``matching``.
+
+    Shared by CAPMDistiller and NPRegularizer so every call site applies the
+    same matching semantics.  ``prototype_weights`` is only used by soft_ot
+    and defaults to uniform masses there.
+    """
+    if matching == "greedy":
+        return greedy_prototype_loss(features, prototypes)
+    if matching == "nearest":
+        return nearest_prototype_loss(features, prototypes)
+    if matching == "random":
+        return random_prototype_loss(features, prototypes, generator=generator)
+    if matching == "soft_ot":
+        if prototype_weights is None:
+            prototype_weights = torch.ones(
+                prototypes.shape[0], dtype=prototypes.dtype, device=prototypes.device
+            )
+        return soft_weighted_prototype_loss(
+            features,
+            prototypes,
+            prototype_weights,
+            entropic_regularization=ot_epsilon,
+            iterations=ot_iterations,
+        )
+    raise ValueError(
+        f"unknown prototype matching {matching!r}; expected one of {MATCHING_MODES}"
+    )
+
+
+class EmaTanhBalancer:
+    """EMA state plus tanh capping, shared by CAPMDistiller and NPRegularizer.
+
+    apply() returns the raw loss unchanged until both EMAs exist (first step),
+    then caps via ema_tanh_balanced_loss.  update() consumes per-step
+    class-summed totals (CAPM's dm_total convention) and tracks the running
+    per-class means.
+    """
+
+    def __init__(
+        self,
+        num_classes: int,
+        enabled: bool = True,
+        decay: float = 0.99,
+        cap_multiplier: float = 3.0,
+        eps: float = 1e-8,
+    ):
+        self.num_classes = int(num_classes)
+        self.enabled = bool(enabled)
+        self.decay = float(decay)
+        self.cap_multiplier = float(cap_multiplier)
+        self.eps = float(eps)
+        self.dm_ema = 0.0
+        self.np_ema = 0.0
+        self.steps = 0
+
+    def apply(self, raw_loss: torch.Tensor) -> torch.Tensor:
+        if not self.enabled or self.steps == 0:
+            return raw_loss
+        return ema_tanh_balanced_loss(
+            raw_loss,
+            dm_ema=self.dm_ema,
+            np_ema=self.np_ema,
+            cap_multiplier=self.cap_multiplier,
+            eps=self.eps,
+        )
+
+    def update(self, main_total: float, np_total: float) -> None:
+        if not self.enabled:
+            return
+        dm_mean = float(main_total) / self.num_classes
+        np_mean = float(np_total) / self.num_classes
+        if self.steps == 0:
+            self.dm_ema = dm_mean
+            self.np_ema = np_mean
+        else:
+            self.dm_ema = self.decay * self.dm_ema + (1.0 - self.decay) * dm_mean
+            self.np_ema = self.decay * self.np_ema + (1.0 - self.decay) * np_mean
+        self.steps += 1

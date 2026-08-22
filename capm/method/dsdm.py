@@ -14,7 +14,12 @@ from utils.diffaugment import (
 )
 
 from .base import BaseDistiller
-from .common import init_syn_from_real, real_batch_per_class
+from .common import (
+    clamp_to_valid_range,
+    init_syn_from_real,
+    normalized_clamp_bounds,
+    real_batch_per_class,
+)
 from .gradient_matching import SiameseDiffAugment
 from .idc import MultiFormation
 
@@ -86,13 +91,9 @@ class DSDMDistiller(BaseDistiller):
         # Official DSDM works in [0, 1] pixel space and clamps the stored
         # images to [0, 1] at every iteration; images here live in normalized
         # space, so clamp to the mapped valid range instead.
-        self.image_min = None
-        self.image_max = None
-        if "mean" in info and "std" in info:
-            mean = torch.as_tensor(info["mean"], dtype=torch.float32, device=self.device)
-            std = torch.as_tensor(info["std"], dtype=torch.float32, device=self.device)
-            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
-            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            info.get("mean"), info.get("std"), self.device
+        )
 
     def _augment_pair(
         self,
@@ -270,10 +271,7 @@ class DSDMDistiller(BaseDistiller):
             if self.image_min is not None and self.image_max is not None:
                 with torch.no_grad():
                     images.copy_(
-                        torch.maximum(
-                            torch.minimum(images, self.image_max),
-                            self.image_min,
-                        )
+                        clamp_to_valid_range(images, self.image_min, self.image_max)
                     )
 
             record = {

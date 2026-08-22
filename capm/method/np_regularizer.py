@@ -27,13 +27,7 @@ from typing import Dict
 
 import torch
 
-from loss.capm import (
-    ema_tanh_balanced_loss,
-    greedy_prototype_loss,
-    nearest_prototype_loss,
-    random_prototype_loss,
-    soft_weighted_prototype_loss,
-)
+from loss.capm import EmaTanhBalancer, prototype_matching_loss
 from model.embedder_pool import EmbedderPool, ViewKey
 from utils.capm_targets import _locked_cache, precompute_targets
 
@@ -81,10 +75,27 @@ class NPRegularizer:
         # Dedicated stream, matching CAPM: random assignment must not disturb
         # the view-sampling stream shared with greedy runs at the same seed.
         self.assignment_generator = torch.Generator().manual_seed(seed + 7919)
-        self.dm_ema = 0.0
-        self.np_ema = 0.0
-        self.np_ema_steps = 0
+        self.balancer = EmaTanhBalancer(
+            self.num_classes,
+            enabled=self.balance_enabled,
+            decay=self.ema_decay,
+            cap_multiplier=self.cap_multiplier,
+            eps=self.balance_eps,
+        )
         self._last_raw_total = 0.0
+
+    # Backward-compatible read views over the shared balancer state.
+    @property
+    def dm_ema(self) -> float:
+        return self.balancer.dm_ema
+
+    @property
+    def np_ema(self) -> float:
+        return self.balancer.np_ema
+
+    @property
+    def np_ema_steps(self) -> int:
+        return self.balancer.steps
 
     def _target(self, view: ViewKey, class_idx: int) -> Dict[str, torch.Tensor]:
         target = self.targets["views"][view]
@@ -104,15 +115,7 @@ class NPRegularizer:
         }
 
     def _balance(self, raw_loss: torch.Tensor) -> torch.Tensor:
-        if not self.balance_enabled or self.np_ema_steps == 0:
-            return raw_loss
-        return ema_tanh_balanced_loss(
-            raw_loss,
-            dm_ema=self.dm_ema,
-            np_ema=self.np_ema,
-            cap_multiplier=self.cap_multiplier,
-            eps=self.balance_eps,
-        )
+        return self.balancer.apply(raw_loss)
 
     def loss(self, images: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
         """Lambda-weighted (and optionally balanced) NP loss for one step.
@@ -134,24 +137,15 @@ class NPRegularizer:
             target = self._target(view, class_idx)
             features = self.pool.forward_embed(self.pool.get(view), class_images)
             features = (features - target["feature_mean"]) / target["feature_std"]
-            if self.matching == "greedy":
-                raw = greedy_prototype_loss(features, target["prototypes"])
-            elif self.matching == "nearest":
-                raw = nearest_prototype_loss(features, target["prototypes"])
-            elif self.matching == "random":
-                raw = random_prototype_loss(
-                    features,
-                    target["prototypes"],
-                    generator=self.assignment_generator,
-                )
-            else:
-                raw = soft_weighted_prototype_loss(
-                    features,
-                    target["prototypes"],
-                    target["prototype_weights"],
-                    entropic_regularization=self.ot_epsilon,
-                    iterations=self.ot_iterations,
-                )
+            raw = prototype_matching_loss(
+                self.matching,
+                features,
+                target["prototypes"],
+                prototype_weights=target["prototype_weights"],
+                generator=self.assignment_generator,
+                ot_epsilon=self.ot_epsilon,
+                ot_iterations=self.ot_iterations,
+            )
             total = total + self.lambda_np * self._balance(raw)
             raw_total += float(raw.detach())
         self._last_raw_total = raw_total
@@ -164,18 +158,7 @@ class NPRegularizer:
         dm_total convention); callers with mean-reduced main losses must
         multiply back by num_classes.
         """
-        if not self.balance_enabled:
-            return
-        dm_mean = float(main_loss_total) / self.num_classes
-        np_mean = self._last_raw_total / self.num_classes
-        if self.np_ema_steps == 0:
-            self.dm_ema = dm_mean
-            self.np_ema = np_mean
-        else:
-            decay = self.ema_decay
-            self.dm_ema = decay * self.dm_ema + (1.0 - decay) * dm_mean
-            self.np_ema = decay * self.np_ema + (1.0 - decay) * np_mean
-        self.np_ema_steps += 1
+        self.balancer.update(main_loss_total, self._last_raw_total)
 
 
 def build_np_regularizer(
