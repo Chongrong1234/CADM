@@ -1,4 +1,4 @@
-"""Shared real-data batch and initialization helpers."""
+"""Shared real-data batch, initialization, and pixel-clamp helpers."""
 
 from typing import Dict, Optional, Tuple
 
@@ -165,3 +165,26 @@ def init_syn_from_real(dst_train, num_classes: int, ipc: int, channel: int, im_s
         for j, i in enumerate(chosen):
             images[c * ipc + j] = dst_train[int(i)][0]
     return images, labels
+
+
+def normalized_clamp_bounds(mean, std, device) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """合法归一化像素区间 [(0-mean)/std, (1-mean)/std]，形状 [1,C,1,1] 可广播。
+
+    所有 image-parameterized 方法每步把合成图钳回该区间，防止梯度尖峰把像素
+    推到 inf 进而 NaN（seed 44 事故）。mean/std 缺省时返回 (None, None)，
+    clamp_to_valid_range 随之成为 no-op。
+    """
+    if mean is None or std is None:
+        return None, None
+    mean_t = torch.as_tensor(mean, dtype=torch.float32, device=device)
+    std_t = torch.as_tensor(std, dtype=torch.float32, device=device)
+    image_min = ((0.0 - mean_t) / std_t).view(1, -1, 1, 1)
+    image_max = ((1.0 - mean_t) / std_t).view(1, -1, 1, 1)
+    return image_min, image_max
+
+
+def clamp_to_valid_range(images: torch.Tensor, image_min, image_max) -> torch.Tensor:
+    """把 images 钳回 [image_min, image_max]；任一边界为 None 时原样返回。"""
+    if image_min is None or image_max is None:
+        return images
+    return torch.maximum(torch.minimum(images, image_max), image_min)

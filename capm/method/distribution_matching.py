@@ -13,7 +13,12 @@ from utils.diffaugment import DiffAugmentParams, diff_augment_official
 from utils.capm_targets import precompute_targets, precompute_test_centroids
 
 from .base import BaseDistiller
-from .common import init_syn_from_real, real_batch_per_class
+from .common import (
+    clamp_to_valid_range,
+    init_syn_from_real,
+    normalized_clamp_bounds,
+    real_batch_per_class,
+)
 from .gradient_matching import SiameseDiffAugment
 from .idc import MultiFormation
 
@@ -311,13 +316,9 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
         # Clamp synthetic images to the valid normalized range after every
         # step, mirroring CAPMDistiller; without it a spiked gradient can push
         # pixels to inf and poison the run with NaN (observed on seed 44).
-        self.image_min = None
-        self.image_max = None
-        if "mean" in info and "std" in info:
-            mean = torch.as_tensor(info["mean"], dtype=torch.float32, device=self.device)
-            std = torch.as_tensor(info["std"], dtype=torch.float32, device=self.device)
-            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
-            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            info.get("mean"), info.get("std"), self.device
+        )
 
     @staticmethod
     def _dm_loss(real_features: torch.Tensor, synthetic_features: torch.Tensor) -> torch.Tensor:
@@ -407,9 +408,8 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
             if self.image_min is not None and self.image_max is not None:
                 with torch.no_grad():
                     self._pool_images.copy_(
-                        torch.maximum(
-                            torch.minimum(self._pool_images, self.image_max),
-                            self.image_min,
+                        clamp_to_valid_range(
+                            self._pool_images, self.image_min, self.image_max
                         )
                     )
 
@@ -479,13 +479,9 @@ class M3D(RandomFeatureDistiller):
         # condensation time, i.e. the multi-op ("M") augmentation mode.
         self.official_aug_params = DiffAugmentParams(aug_mode="M")
         info = self.cfg["dataset_info"]
-        self.image_min = None
-        self.image_max = None
-        if "mean" in info and "std" in info:
-            mean = torch.as_tensor(info["mean"], dtype=torch.float32, device=self.device)
-            std = torch.as_tensor(info["std"], dtype=torch.float32, device=self.device)
-            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
-            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            info.get("mean"), info.get("std"), self.device
+        )
 
     def feature_loss(self, real: torch.Tensor, synthetic: torch.Tensor) -> torch.Tensor:
         return _multi_kernel_mmd(
@@ -549,10 +545,7 @@ class M3D(RandomFeatureDistiller):
             if self.image_min is not None and self.image_max is not None:
                 with torch.no_grad():
                     images.copy_(
-                        torch.maximum(
-                            torch.minimum(images, self.image_max),
-                            self.image_min,
-                        )
+                        clamp_to_valid_range(images, self.image_min, self.image_max)
                     )
 
             record = {"iter": iteration, "loss": sum(losses) / self.num_classes}
