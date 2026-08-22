@@ -5,6 +5,9 @@ seed: 42
 
 ipc: 1
 lambda_np: 1.0
+# 引擎在缺省 model 时回退 initialization.target_arch（MLP）；合并 capm.yaml 默认
+# （model: ConvNet3IN）后必须显式钉住，行为不变。
+model: MLP
 
 pool:
   archs: [MLP]
@@ -18,6 +21,8 @@ initialization:
 distill:
   iterations: 10
   image_lr: 0.1
+  # 引擎缺省 batch_real_per_class=ipc（=1）；合并 capm.yaml 默认（256）后须显式钉住。
+  batch_real_per_class: 1
   log_interval: 1
   save_interval: 10
 

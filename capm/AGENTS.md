@@ -22,15 +22,15 @@ L_total = L_DM + lambda_np * L_NP_balanced
 ## 2. 目录结构
 
 ```text
-method/            方法实现（capm.py 有独立 runner，其余走统一 registry）
+method/            方法实现（全部走统一 registry；capm.py 另有 DDP 专用 runner）
 registry/          方法注册表（register_method / get_method，别名 k-center→kcenter 等）
 loss/              CAPM 损失与 optimal transport
 utils/             capm_targets（聚类/质心缓存）、evaluate、config、diffaugment、profiling
 dataset/           数据加载与 dataset_info（含 mean/std，供合成图钳制）
 model/             网络定义与 embedder pool
-config/methods/    每方法一个 yaml；eval.repeats 统一为 1
-scripts/           run_method.py（统一入口）、run_capm.py（CAPM 专用）、队列与评测脚本
-tests/             pytest，84 项
+config/methods/    每方法一个 yaml；eval.repeats 统一为 1；capm.yaml 是 CAPM 严格合并默认全集
+scripts/           run_method.py（统一入口）、run_capm.py（CAPM DDP/生产入口）、队列与评测脚本
+tests/             pytest，106 项
 results/ results_v2/ results_np/ results_ncfm_official/   结果（多为符号链接或大产物）
 checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 ```
@@ -38,14 +38,17 @@ checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 ## 3. 常用命令
 
 ```bash
-# 测试（全量必须绿：84 passed）
+# 测试（全量必须绿：106 passed）
 .venv/bin/python -m pytest tests/ -q
 
 # 跑一个已注册方法（baseline / selector）
 .venv/bin/python scripts/run_method.py --method dm --config config/methods/dm.yaml
 
-# 跑 CAPM（专用入口）
+# 跑 CAPM（DDP / 生产入口；配置经 config/methods/capm.yaml 严格合并）
 .venv/bin/python scripts/run_capm.py --config config/methods/capm_cifar10_ipc10.yaml
+
+# CAPM 单进程 registry 入口（与 run_method.py 其他方法同契约，仅适合小规模调试）
+.venv/bin/python scripts/run_method.py --method capm --config config/methods/capm_debug_cifar10.yaml
 
 # 评测合成集 / 聚合 / 队列脚本见 scripts/run_*.sh 头部注释
 ```
