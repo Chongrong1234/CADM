@@ -180,13 +180,18 @@ class DataDAMDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
-        history = []
+        # 只进 history 的标量延迟物化：每 iteration 存 detach 张量，打印点单次同步，
+        # 循环结束后一次性取回并重建 history（数值与原实现逐位一致）。
+        loss_records = []
+        attention_records = []
+        output_records = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             real_by_class = real_batch_per_class(
                 self.dst_train,
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
             net = self._new_network()
             real_images, synthetic_images = self._batches(images, labels, real_by_class)
@@ -196,20 +201,34 @@ class DataDAMDistiller(BaseDistiller):
             loss.backward()
             optimizer.step()
 
-            record = {
-                "iter": iteration,
-                "loss": float(loss.detach()),
-                "attention": float(attention_loss.detach()),
-                "output": float(output_loss.detach()),
-            }
-            history.append(record)
+            loss_record = loss.detach()
+            attention_record = attention_loss.detach()
+            output_record = output_loss.detach()
+            loss_records.append(loss_record)
+            attention_records.append(attention_record)
+            output_records.append(output_record)
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                loss_value, attention_value, output_value = torch.stack(
+                    [loss_record, attention_record, output_record]).cpu().tolist()
                 print(
                     f"[datadam {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} attention={record['attention']:.4f} "
-                    f"output={record['output']:.4f}"
+                    f"loss={loss_value:.4f} attention={attention_value:.4f} "
+                    f"output={output_value:.4f}"
                 )
 
+        loss_values = torch.stack(loss_records).cpu().tolist()
+        attention_values = torch.stack(attention_records).cpu().tolist()
+        output_values = torch.stack(output_records).cpu().tolist()
+        history = [
+            {
+                "iter": iteration,
+                "loss": loss_value,
+                "attention": attention_value,
+                "output": output_value,
+            }
+            for iteration, (loss_value, attention_value, output_value) in enumerate(
+                zip(loss_values, attention_values, output_values), start=1)
+        ]
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {

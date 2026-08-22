@@ -21,6 +21,23 @@ from .base import BaseDistiller
 from .common import class_tensor_cache, init_syn_from_real
 from .idc import MultiFormation
 
+# _cf_loss 频率矩阵的 (pinned, gpu) 缓冲缓存，键为 (num, dim, dtype, device)。
+_FREQUENCY_BUFFER_CACHE: dict = {}
+
+
+def _frequency_buffers(
+    num_frequencies: int, dim: int, dtype: torch.dtype, device: torch.device
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(pinned CPU staging, GPU) 缓冲对，按形状/设备复用。"""
+    key = (int(num_frequencies), int(dim), dtype, str(device))
+    pair = _FREQUENCY_BUFFER_CACHE.get(key)
+    if pair is None:
+        pin = torch.empty(int(num_frequencies), int(dim), dtype=dtype).pin_memory()
+        gpu = torch.empty(int(num_frequencies), int(dim), dtype=dtype, device=device)
+        pair = (pin, gpu)
+        _FREQUENCY_BUFFER_CACHE[key] = pair
+    return pair
+
 
 def _cf_loss(
     real_features: torch.Tensor,
@@ -34,12 +51,23 @@ def _cf_loss(
     with torch.no_grad():
         real_features = F.normalize(real_features, dim=1)
     synthetic_features = F.normalize(synthetic_features, dim=1)
-    frequencies = torch.randn(
+    # 频率矩阵仍在 CPU 侧用同一 generator 采样（值逐位不变），但经 pinned
+    # staging + non_blocking 拷贝上 GPU，省掉 pageable H2D 的同步停顿。
+    pin, gpu = _frequency_buffers(
+        int(num_frequencies),
+        synthetic_features.shape[1],
+        synthetic_features.dtype,
+        synthetic_features.device,
+    )
+    torch.randn(
         int(num_frequencies),
         synthetic_features.shape[1],
         generator=generator,
         dtype=synthetic_features.dtype,
-    ).to(synthetic_features.device)
+        out=pin,
+    )
+    gpu.copy_(pin, non_blocking=True)
+    frequencies = gpu
 
     real_projection = frequencies @ real_features.T
     synthetic_projection = frequencies @ synthetic_features.T
@@ -87,6 +115,13 @@ class OfficialModelPool:
         self.final.requires_grad_(False)
         self.interval.train()
         self.final.train()
+        # 20 对 init/trained 状态总量仅 ~MB 级，整体预搬 GPU；
+        # 否则 sample() 每 iter 逐参数 H2D 拷贝是主要停顿源。数值不变。
+        self.init_states = [self._move_state(state) for state in self.init_states]
+        self.trained_states = [self._move_state(state) for state in self.trained_states]
+
+    def _move_state(self, state):
+        return {name: value.to(self.device) for name, value in state.items()}
 
     @staticmethod
     def _read_state(path: Path):
@@ -106,11 +141,11 @@ class OfficialModelPool:
         with torch.no_grad():
             for name, parameter in self.interval.named_parameters():
                 parameter.copy_(
-                    interpolation * init_state[name].to(self.device)
-                    + (1.0 - interpolation) * trained_state[name].to(self.device)
+                    interpolation * init_state[name]
+                    + (1.0 - interpolation) * trained_state[name]
                 )
             for name, buffer in self.interval.named_buffers():
-                buffer.copy_(trained_state[name].to(self.device))
+                buffer.copy_(trained_state[name])
         return self.interval
 
 
@@ -155,7 +190,9 @@ class NCFMDistiller(BaseDistiller):
             raise ValueError("NP regularization is not part of strict NCFM reruns")
 
     def _load_class_data(self):
-        return class_tensor_cache(self.dst_train, self.num_classes)
+        # 类别张量常驻 GPU（CIFAR10 全量仅 ~600MB），批采样在 GPU 完成，
+        # 省掉每 class×iter 的整批 H2D；采样值与 CPU 路径逐位一致。
+        return class_tensor_cache(self.dst_train, self.num_classes, device=self.device)
 
     def _real_batches(self):
         batch_size = int(self.dcfg["batch_real_per_class"])
@@ -169,7 +206,10 @@ class NCFMDistiller(BaseDistiller):
                     permutation = torch.randperm(images.shape[0], generator=self.generator)
                     position = 0
                 take = min(batch_size - sum(item.shape[0] for item in selected), permutation.numel() - position)
-                selected.append(images.index_select(0, permutation[position:position + take]))
+                take_idx = permutation[position:position + take]
+                if images.device.type != "cpu":
+                    take_idx = take_idx.to(images.device, non_blocking=True)
+                selected.append(images.index_select(0, take_idx))
                 position += take
                 self.class_permutations[class_idx] = permutation
                 self.class_positions[class_idx] = position
@@ -258,16 +298,18 @@ class NCFMDistiller(BaseDistiller):
             self._clamp_images(images)
             net = self.pool.sample(self.generator)
             real_by_class = self._real_batches()
-            match_losses = []
+            # device 侧 float64 累加（fp32→fp64 精确、顺序不变），逐 class 的
+            # float() 同步降为每 iter 一次（stack 后单次 D2H）。
+            match_acc = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 synthetic = self._synthetic_class(images, labels, class_idx)
                 loss = self._match_loss(net, real_by_class[class_idx], synthetic)
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-                match_losses.append(float(loss.detach()))
+                match_acc += loss.detach()
 
-            calibration_losses = []
+            calibration_acc = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 synthetic = self._synthetic_class(images, labels, class_idx)
                 targets = torch.full(
@@ -277,14 +319,15 @@ class NCFMDistiller(BaseDistiller):
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
-                calibration_losses.append(float(loss.detach()))
+                calibration_acc += loss.detach()
 
-            current_loss = (sum(match_losses) + sum(calibration_losses)) / self.num_classes
+            match_sum, calibration_sum = torch.stack([match_acc, calibration_acc]).cpu().tolist()
+            current_loss = (match_sum + calibration_sum) / self.num_classes
             scheduler.step(current_loss)
             record = {
                 "iter": iteration,
-                "match_loss": sum(match_losses) / self.num_classes,
-                "calibration_loss": sum(calibration_losses) / self.num_classes,
+                "match_loss": match_sum / self.num_classes,
+                "calibration_loss": calibration_sum / self.num_classes,
                 "loss": current_loss,
                 "lr": optimizer.param_groups[0]["lr"],
             }

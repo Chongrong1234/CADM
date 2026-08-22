@@ -48,6 +48,26 @@ def _sample_token(tokens: list[str], stream: _SeedStream, device: torch.device) 
     return tokens[int(idx)]
 
 
+def sample_augment_token(
+    strategy: str,
+    seed: int,
+    params: "DiffAugmentParams",
+    device: torch.device,
+) -> Optional[str]:
+    """为同一 seed 的 Siamese 增广对预先采样 token（仅 aug_mode='S'）。
+
+    值与 diff_augment_official 内部逐次调用 _sample_token 完全一致；同一 seed
+    采样一次后以 token= 传给各次调用，可省掉重复的 GPU→CPU 同步。
+    aug_mode != 'S' 或策略为空时返回 None（调用方内部也不会采样 token）。
+    """
+    if params.aug_mode != "S":
+        return None
+    tokens = [token for token in strategy.split("_") if token]
+    if not tokens:
+        return None
+    return _sample_token(tokens, _SeedStream(seed), device)
+
+
 def _rand_scale(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> torch.Tensor:
     ratio = float(p.ratio_scale)
     stream.set()
@@ -175,11 +195,12 @@ def diff_augment_official(
     *,
     seed: Optional[int] = None,
     params: Optional[DiffAugmentParams] = None,
+    token: Optional[str] = None,
 ) -> torch.Tensor:
     if strategy in {"", "none", "None"}:
         return x
     params = params or DiffAugmentParams()
-    tokens = [token for token in strategy.split("_") if token]
+    tokens = [t for t in strategy.split("_") if t]
     if not tokens:
         return x
     unknown = set(tokens) - set(AUGMENT_FNS)
@@ -188,7 +209,12 @@ def diff_augment_official(
 
     stream = _SeedStream(seed)
     if params.aug_mode == "S":
-        tokens = [_sample_token(tokens, stream, x.device)]
+        if token is None:
+            tokens = [_sample_token(tokens, stream, x.device)]
+        else:
+            # 与 _sample_token 内部的 set() 对齐，保持全局 RNG 流逐位一致。
+            stream.set()
+            tokens = [token]
     elif params.aug_mode != "M":
         raise ValueError(f"Unknown DiffAugment mode: {params.aug_mode}")
 
@@ -208,8 +234,11 @@ def diff_augment_official_siamese(
     params: Optional[DiffAugmentParams] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply official DiffAugment with one shared random seed to real/synthetic."""
+    params = params or DiffAugmentParams()
     seed = int(torch.randint(0, 100000, (), generator=generator))
+    # 同一 seed 的两次调用 token 必然相同，只采样一次，省一次 GPU→CPU 同步。
+    token = sample_augment_token(strategy, seed, params, real.device)
     return (
-        diff_augment_official(real, strategy, seed=seed, params=params),
-        diff_augment_official(synthetic, strategy, seed=seed, params=params),
+        diff_augment_official(real, strategy, seed=seed, params=params, token=token),
+        diff_augment_official(synthetic, strategy, seed=seed, params=params, token=token),
     )

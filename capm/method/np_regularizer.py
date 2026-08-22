@@ -29,7 +29,7 @@ import torch
 
 from loss.capm import EmaTanhBalancer, prototype_matching_loss
 from model.embedder_pool import EmbedderPool, ViewKey
-from utils.capm_targets import _locked_cache, precompute_targets
+from utils.capm_targets import _locked_cache, move_targets_to_device, precompute_targets
 
 
 class NPRegularizer:
@@ -44,6 +44,8 @@ class NPRegularizer:
         self.cfg = cfg
         self.pool = pool
         self.targets = targets
+        # 蒸馏热循环每 class×step 都要取 target；整体预搬 GPU，避免逐张量 H2D。
+        self._targets_gpu = move_targets_to_device(targets, torch.device(device))
         self.num_classes = int(num_classes)
         self.device = torch.device(device)
         self.lambda_np = float(cfg.get("lambda_np", 1.0))
@@ -98,18 +100,19 @@ class NPRegularizer:
         return self.balancer.steps
 
     def _target(self, view: ViewKey, class_idx: int) -> Dict[str, torch.Tensor]:
-        target = self.targets["views"][view]
-        prototypes = target["prototypes"][class_idx].to(self.device)
+        # targets 已在 __init__ 整体预搬到 device；这里只做 GPU 侧索引（零拷贝）。
+        target = self._targets_gpu[view]
+        prototypes = target["prototypes"][class_idx]
         prototype_weights = target.get("prototype_weights")
         if prototype_weights is None:
             prototype_weights = torch.ones(
                 prototypes.shape[0], dtype=prototypes.dtype, device=self.device
             )
         else:
-            prototype_weights = prototype_weights[class_idx].to(self.device)
+            prototype_weights = prototype_weights[class_idx]
         return {
-            "feature_mean": target["feature_mean"].to(self.device),
-            "feature_std": target["feature_std"].to(self.device),
+            "feature_mean": target["feature_mean"],
+            "feature_std": target["feature_std"],
             "prototypes": prototypes,
             "prototype_weights": prototype_weights,
         }
@@ -129,7 +132,9 @@ class NPRegularizer:
             weights=self.view_sampling_weights,
         )
         total = images.sum() * 0.0
-        raw_total = 0.0
+        # device 侧 float64 累加（fp32→fp64 精确、顺序不变，数值与逐 class
+        # float() 求和逐位一致），把每 class 一次的 GPU→CPU 同步降为每步一次。
+        raw_acc = torch.zeros((), dtype=torch.float64, device=self.device)
         for class_idx, view in enumerate(views):
             class_images = images[labels == class_idx]
             if class_images.shape[0] == 0:
@@ -147,8 +152,8 @@ class NPRegularizer:
                 ot_iterations=self.ot_iterations,
             )
             total = total + self.lambda_np * self._balance(raw)
-            raw_total += float(raw.detach())
-        self._last_raw_total = raw_total
+            raw_acc += raw.detach()
+        self._last_raw_total = float(raw_acc)
         return total
 
     def finish_step(self, main_loss_total: float) -> None:

@@ -220,7 +220,10 @@ class DSDMDistiller(BaseDistiller):
             momentum=float(self.dcfg["image_momentum"]),
         )
         history_prototypes: list[torch.Tensor | None] = [None] * self.num_classes
-        history = []
+        # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
+        # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
+        loss_sums = []
+        history_meta = []
 
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             view = self.pool.sample_views(1, self.generator)[0]
@@ -230,8 +233,9 @@ class DSDMDistiller(BaseDistiller):
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
-            losses = []
+            loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images, _ = self._sample_synthetic(images, labels, class_idx)
@@ -247,7 +251,7 @@ class DSDMDistiller(BaseDistiller):
                 loss = self._loss(net, real_images, synthetic_images, prior)
                 loss.backward()
                 optimizer.step()
-                losses.append(float(loss.detach()))
+                loss_sum += loss.detach()
 
             # Official DSDM refreshes the per-class history prototypes after
             # the class loop: the updated images are re-decoded and freshly
@@ -274,18 +278,20 @@ class DSDMDistiller(BaseDistiller):
                         clamp_to_valid_range(images, self.image_min, self.image_max)
                     )
 
-            record = {
-                "iter": iteration,
-                "loss": sum(losses) / self.num_classes,
-                "view": self.pool.view_name(view),
-            }
-            history.append(record)
+            view_name = self.pool.view_name(view)
+            loss_sums.append(loss_sum)
+            history_meta.append((iteration, view_name))
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
                     f"[dsdm {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} view={record['view']}"
+                    f"loss={float(loss_sum) / self.num_classes:.4f} view={view_name}"
                 )
 
+        loss_totals = torch.stack(loss_sums).cpu().tolist()
+        history = [
+            {"iter": iteration, "loss": loss_total / self.num_classes, "view": view_name}
+            for (iteration, view_name), loss_total in zip(history_meta, loss_totals)
+        ]
         output_images, output_labels = self._expanded_artifact(images, labels)
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)

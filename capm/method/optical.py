@@ -99,7 +99,10 @@ class OPTICALDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
-        history = []
+        # 只进 history 的标量延迟物化：每 iteration 存 detach 张量，打印点单次同步，
+        # 循环结束后一次性取回并重建 history（数值与原实现逐位一致）。
+        loss_records = []
+        entropy_records = []
 
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             net = self._new_network()
@@ -108,6 +111,7 @@ class OPTICALDistiller(BaseDistiller):
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
 
             image_optimizer.zero_grad(set_to_none=True)
@@ -132,19 +136,30 @@ class OPTICALDistiller(BaseDistiller):
             loss.backward()
             image_optimizer.step()
 
-            record = {
-                "iter": iteration,
-                "loss": float(loss.detach()),
-                "allocation_entropy": float((entropy / self.num_classes).detach()),
-            }
-            history.append(record)
+            loss_record = loss.detach()
+            entropy_record = (entropy / self.num_classes).detach()
+            loss_records.append(loss_record)
+            entropy_records.append(entropy_record)
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                loss_value, entropy_value = torch.stack(
+                    [loss_record, entropy_record]).cpu().tolist()
                 print(
                     f"[optical {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} "
-                    f"entropy={record['allocation_entropy']:.4f}"
+                    f"loss={loss_value:.4f} "
+                    f"entropy={entropy_value:.4f}"
                 )
 
+        loss_values = torch.stack(loss_records).cpu().tolist()
+        entropy_values = torch.stack(entropy_records).cpu().tolist()
+        history = [
+            {
+                "iter": iteration,
+                "loss": loss_value,
+                "allocation_entropy": entropy_value,
+            }
+            for iteration, (loss_value, entropy_value) in enumerate(
+                zip(loss_values, entropy_values), start=1)
+        ]
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {

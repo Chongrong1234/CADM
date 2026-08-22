@@ -68,6 +68,63 @@ def test_greedy_prototype_loss_requires_equal_counts():
         greedy_prototype_loss(features, prototypes)
 
 
+def _greedy_prototype_loss_legacy(
+    features: torch.Tensor,
+    prototypes: torch.Tensor,
+) -> torch.Tensor:
+    """向量化前的参照实现：argsort + CPU Python 循环，作为数值语义基准。"""
+    feature_dim = max(1, int(features.shape[-1]))
+    distances = torch.cdist(features, prototypes).square() / feature_dim
+    num_items = int(features.shape[0])
+    assigned_rows: set[int] = set()
+    assigned_cols: set[int] = set()
+    row_indices: list[int] = []
+    col_indices: list[int] = []
+    flat_order = torch.argsort(distances.detach().flatten()).cpu().tolist()
+    for flat_index in flat_order:
+        row = int(flat_index // num_items)
+        col = int(flat_index % num_items)
+        if row in assigned_rows or col in assigned_cols:
+            continue
+        assigned_rows.add(row)
+        assigned_cols.add(col)
+        row_indices.append(row)
+        col_indices.append(col)
+        if len(row_indices) == num_items:
+            break
+    rows = torch.as_tensor(row_indices, dtype=torch.long, device=features.device)
+    cols = torch.as_tensor(col_indices, dtype=torch.long, device=features.device)
+    return distances[rows, cols].mean()
+
+
+@pytest.mark.parametrize("num_items,feature_dim", [(1, 3), (2, 5), (10, 7), (17, 4)])
+def test_greedy_prototype_loss_matches_legacy_reference(num_items, feature_dim):
+    """On-device masked-argmin 选择必须与旧 argsort+CPU 循环逐对一致（含梯度）。"""
+    generator = torch.Generator().manual_seed(num_items * 100 + feature_dim)
+    prototypes = torch.randn(num_items, feature_dim, generator=generator)
+    features = torch.randn(num_items, feature_dim, generator=generator)
+    reference_features = features.detach().clone().requires_grad_(True)
+    new_features = features.detach().clone().requires_grad_(True)
+
+    reference_loss = _greedy_prototype_loss_legacy(reference_features, prototypes)
+    new_loss = greedy_prototype_loss(new_features, prototypes)
+    assert torch.equal(new_loss, reference_loss)
+
+    reference_loss.backward()
+    new_loss.backward()
+    assert torch.equal(new_features.grad, reference_features.grad)
+
+
+def test_greedy_prototype_loss_tie_rows_keep_loss_value():
+    """重复行造成的平局可以改变配对身份，但选出的距离多重集合不变。"""
+    prototypes = torch.tensor([[0.9, 0.0], [0.0, 1.0], [2.0, 2.0]])
+    features = torch.tensor([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]])
+    torch.testing.assert_close(
+        greedy_prototype_loss(features, prototypes),
+        _greedy_prototype_loss_legacy(features, prototypes),
+    )
+
+
 def test_soft_weighted_prototype_loss_accepts_nonuniform_masses_and_backpropagates():
     features = torch.tensor(
         [[0.0, 0.0], [0.2, 0.0]],

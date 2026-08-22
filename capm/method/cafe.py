@@ -204,7 +204,18 @@ class CAFEDistiller(BaseDistiller):
             self.num_classes,
             _WATCH_PER_CLASS,
             generator=self.generator,
+            device=self.device,
         )
+
+    @staticmethod
+    def _materialize_scalars(latest_match, latest_discrimination) -> tuple[float, float]:
+        """外层循环里只进 history 的两个标量延迟到返回前单次同步取回；
+        循环未执行时（latest_match 仍为 0.0）保持原语义。"""
+        if not isinstance(latest_match, torch.Tensor):
+            return float(latest_match), float(latest_discrimination)
+        match_value, discrimination_value = torch.stack(
+            [latest_match, latest_discrimination]).cpu().tolist()
+        return match_value, discrimination_value
 
     def _outer_loop(
         self,
@@ -226,6 +237,7 @@ class CAFEDistiller(BaseDistiller):
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
             image_optimizer.zero_grad(set_to_none=True)
             matching, discrimination = self._matching_and_discrimination_loss(
@@ -233,17 +245,22 @@ class CAFEDistiller(BaseDistiller):
             loss = matching + discrimination
             loss.backward()
             image_optimizer.step()
-            latest_match = float(matching.detach())
-            latest_discrimination = float(discrimination.detach())
+            # 只进 history：先存 detach 张量，本方法返回前单次同步取回
+            latest_match = matching.detach()
+            latest_discrimination = discrimination.detach()
 
             accuracies.append(self._network_accuracy(net, self._watch_batch()))
             if (
                 len(accuracies) == accuracies.maxlen
                 and max(accuracies) - min(accuracies) < float(self.cfg["outer_tolerance"])
             ):
-                return latest_match, latest_discrimination, step, inner_steps_total
+                match_value, discrimination_value = self._materialize_scalars(
+                    latest_match, latest_discrimination)
+                return match_value, discrimination_value, step, inner_steps_total
             inner_steps_total += self._inner_loop(net, network_optimizer, images, labels)
-        return latest_match, latest_discrimination, int(self.cfg["outer_max_steps"]), inner_steps_total
+        match_value, discrimination_value = self._materialize_scalars(
+            latest_match, latest_discrimination)
+        return match_value, discrimination_value, int(self.cfg["outer_max_steps"]), inner_steps_total
 
     def _inner_loop(
         self,

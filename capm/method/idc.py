@@ -239,7 +239,8 @@ class IDCDistiller(BaseDistiller):
             return
         for _ in range(int(self.cfg["net_update_steps"])):
             real_by_class = real_batch_per_class(
-                self.dst_train, self.num_classes, count, generator=self.generator)
+                self.dst_train, self.num_classes, count, generator=self.generator,
+                device=self.device)
             images = torch.cat([real_by_class[class_idx] for class_idx in range(self.num_classes)]).to(
                 self.device)
             labels = torch.arange(self.num_classes, device=self.device).repeat_interleave(count)
@@ -255,6 +256,7 @@ class IDCDistiller(BaseDistiller):
             self.num_classes,
             int(self.dcfg["batch_real_per_class"]),
             generator=self.generator,
+            device=self.device,
         )
 
     def _real_images(self, class_idx: int) -> torch.Tensor:
@@ -299,7 +301,10 @@ class IDCDistiller(BaseDistiller):
 
         net = None
         network_optimizer = None
-        history = []
+        # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
+        # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
+        loss_sums = []
+        history_meta = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             if net is None or (iteration - 1) % fix_iter == 0:
                 net = self._new_network()
@@ -311,7 +316,7 @@ class IDCDistiller(BaseDistiller):
                 )
 
             self._prepare_real_batches(net, iteration)
-            losses = []
+            loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 real_images = self._real_images(class_idx)
                 real_labels = torch.full(
@@ -331,21 +336,25 @@ class IDCDistiller(BaseDistiller):
                 )
                 loss.backward()
                 image_optimizer.step()
-                losses.append(float(loss.detach()))
+                loss_sum += loss.detach()
 
             self._update_network_on_real(net, network_optimizer)
-            record = {
-                "iter": iteration,
-                "loss": sum(losses) / self.num_classes,
-                "expanded_ipc": int(self._sample_synthetic(images, labels, 0)[0].shape[0]),
-            }
-            history.append(record)
+            expanded_ipc = int(self._sample_synthetic(images, labels, 0)[0].shape[0])
+            loss_sums.append(loss_sum)
+            history_meta.append((iteration, expanded_ipc))
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
                     f"[idc {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} expanded_ipc={record['expanded_ipc']}"
+                    f"loss={float(loss_sum) / self.num_classes:.4f} "
+                    f"expanded_ipc={expanded_ipc}"
                 )
 
+        loss_totals = torch.stack(loss_sums).cpu().tolist()
+        history = [
+            {"iter": iteration, "loss": loss_total / self.num_classes,
+             "expanded_ipc": expanded_ipc}
+            for (iteration, expanded_ipc), loss_total in zip(history_meta, loss_totals)
+        ]
         output_images, output_labels = self._expanded_artifact(images, labels)
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
@@ -377,7 +386,8 @@ class DREAMDistiller(IDCDistiller):
     def _class_features(self, net: nn.Module, class_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         targets = torch.as_tensor(self.dst_train.targets)
         indices = torch.nonzero(targets == class_idx).flatten()
-        images = class_tensor_cache(self.dst_train, self.num_classes)[class_idx]
+        images = class_tensor_cache(
+            self.dst_train, self.num_classes, device=self.device)[class_idx]
         loader = DataLoader(
             images,
             batch_size=int(self.cfg["representative_feature_batch"]),

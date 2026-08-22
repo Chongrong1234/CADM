@@ -49,7 +49,7 @@ def main():
     method_cls = get_method(args.method)
     method = method_cls(cfg, dst_train, dst_test, device)
     profile_name = f"{args.method}_{cfg['dataset']}_ipc{cfg['ipc']}"
-    with profile_run(profile_name, enabled=args.profile):
+    with profile_run(profile_name, enabled=True if args.profile else None):
         with nvtx_range(f"{args.method}.run", color="green"):
             out_dir = method.run()
     print(f"[run_method] {args.method} ({method_kind(args.method)}) -> {out_dir}")

@@ -137,7 +137,10 @@ class IIDDistiller(IDMDistiller):
         images, labels = self._initial_images()
         image_optimizer = self._image_optimizer(images)
         networks, network_optimizers = self._initial_networks()
-        history = []
+        # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
+        # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
+        loss_sums = []
+        history_meta = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._refresh_network_pool(iteration, networks, network_optimizers)
             match_indices = torch.randperm(len(networks), generator=self.generator)[
@@ -148,7 +151,7 @@ class IIDDistiller(IDMDistiller):
             auxiliary_net = self.auxiliary_pool.get(auxiliary_view)
             real_by_class = self._real_batches()
 
-            losses = []
+            loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images = images[labels == class_idx]
@@ -174,21 +177,24 @@ class IIDDistiller(IDMDistiller):
                 )
                 loss.backward()
                 image_optimizer.step()
-                losses.append(float(loss.detach()))
+                loss_sum += loss.detach()
 
             self._update_networks(networks, network_optimizers)
-            record = {
-                "iter": iteration,
-                "loss": sum(losses) / self.num_classes,
-                "auxiliary_view": self.auxiliary_pool.view_name(auxiliary_view),
-            }
-            history.append(record)
+            view_name = self.auxiliary_pool.view_name(auxiliary_view)
+            loss_sums.append(loss_sum)
+            history_meta.append((iteration, view_name))
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
                     f"[iid {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f}"
+                    f"loss={float(loss_sum) / self.num_classes:.4f}"
                 )
 
+        loss_totals = torch.stack(loss_sums).cpu().tolist()
+        history = [
+            {"iter": iteration, "loss": loss_total / self.num_classes,
+             "auxiliary_view": view_name}
+            for (iteration, view_name), loss_total in zip(history_meta, loss_totals)
+        ]
         result_images = images.detach().cpu()
         result_labels = labels.detach().cpu()
         if self.partition_augment:
@@ -297,6 +303,7 @@ class IIDDistiller(IDMDistiller):
             self.num_classes,
             int(self.dcfg["batch_real_per_class"]),
             generator=self.generator,
+            device=self.device,
         )
 
 

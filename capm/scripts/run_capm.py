@@ -538,7 +538,8 @@ def main():
         save_dir = os.path.join(cfg["paths"]["checkpoint_dir"], "distill", run_name)
         with profile_run(
             "capm_distill",
-            enabled=args.profile,
+            # None lets CAPM_PROFILE=1 enable profiling (False would veto it).
+            enabled=True if args.profile else None,
             out_dir=os.path.join(save_dir, "profiling"),
         ):
             with nvtx_range("capm.distiller_run", color="green"):

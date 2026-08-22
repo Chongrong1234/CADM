@@ -10,8 +10,7 @@ seed: 42
 ipc: 10
 model: ConvNet3IN
 init: cluster
-optimizer: sgd
-image_momentum: 0.5
+optimizer: adam
 dsa: true
 dsa_strategy: color_crop_cutout_flip_scale_rotate
 dsa_pad: 4
@@ -49,7 +48,7 @@ initialization:
 
 distill:
   iterations: 20000
-  image_lr: 1.0
+  image_lr: 0.01  # Adam per-coordinate step (SGD recipe used 1.0)
   batch_real_per_class: 256
   log_interval: 100
   save_interval: 2000

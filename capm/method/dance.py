@@ -218,7 +218,11 @@ class DANCEDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
-        history = []
+        # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
+        # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
+        history_meta = []
+        inner_loss_sums = []
+        calibration_loss_sums = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             interval_model, final_model, model_index, alpha = self.model_pool.sample(self.generator)
             real_by_class = real_batch_per_class(
@@ -226,8 +230,9 @@ class DANCEDistiller(BaseDistiller):
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
-            inner_losses = []
+            inner_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images, _ = self._synthetic_class(images, labels, class_idx)
@@ -241,9 +246,9 @@ class DANCEDistiller(BaseDistiller):
                 ).pow(2).sum()
                 loss.backward()
                 optimizer.step()
-                inner_losses.append(float(loss.detach()))
+                inner_loss_sum += loss.detach()
 
-            calibration_losses = []
+            calibration_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for _ in range(self.calibration_steps):
                 for class_idx in range(self.num_classes):
                     synthetic_images, synthetic_labels = self._synthetic_class(
@@ -255,22 +260,35 @@ class DANCEDistiller(BaseDistiller):
                     )
                     loss.backward()
                     optimizer.step()
-                    calibration_losses.append(float(loss.detach()))
+                    calibration_loss_sum += loss.detach()
 
-            record = {
+            inner_loss_sums.append(inner_loss_sum)
+            calibration_loss_sums.append(calibration_loss_sum)
+            history_meta.append((iteration, model_index, alpha))
+            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                inner_total, calibration_total = torch.stack(
+                    [inner_loss_sum, calibration_loss_sum]).cpu().tolist()
+                print(
+                    f"[dance {iteration}/{self.dcfg['iterations']}] "
+                    f"loss={inner_total / self.num_classes:.4f} "
+                    f"calibration={calibration_total / (self.calibration_steps * self.num_classes):.4f}"
+                )
+
+        # 循环结束后一次性取回并重建 history（键名、顺序、数值与原实现逐位一致；
+        # /num_classes 等除法在 float 之后用 Python 完成，运算次序不变）
+        inner_totals = torch.stack(inner_loss_sums).cpu().tolist()
+        calibration_totals = torch.stack(calibration_loss_sums).cpu().tolist()
+        history = [
+            {
                 "iter": iteration,
-                "loss": sum(inner_losses) / self.num_classes,
-                "calibration": sum(calibration_losses) / len(calibration_losses),
+                "loss": inner_total / self.num_classes,
+                "calibration": calibration_total / (self.calibration_steps * self.num_classes),
                 "premodel": model_index,
                 "alpha": alpha,
             }
-            history.append(record)
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
-                print(
-                    f"[dance {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} calibration={record['calibration']:.4f}"
-                )
-
+            for (iteration, model_index, alpha), inner_total, calibration_total in zip(
+                history_meta, inner_totals, calibration_totals)
+        ]
         output_images, output_labels = self._expanded_artifact(images, labels)
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)

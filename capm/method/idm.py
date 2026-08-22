@@ -210,7 +210,10 @@ class IDMDistiller(BaseDistiller):
             network_optimizers.append(optimizer)
             network_meters.append([0, 0])
 
-        history = []
+        # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
+        # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
+        loss_sums = []
+        history_meta = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._refresh_network_pool(
                 iteration, networks, network_optimizers, network_meters)
@@ -224,9 +227,10 @@ class IDMDistiller(BaseDistiller):
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
+                device=self.device,
             )
 
-            losses = []
+            loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images = images[labels == class_idx]
@@ -241,25 +245,31 @@ class IDMDistiller(BaseDistiller):
                     synthetic_images, class_idx)
                 loss.backward()
                 image_optimizer.step()
-                losses.append(float(loss.detach()))
+                loss_sum += loss.detach()
 
             self._update_networks(networks, network_optimizers, network_meters)
             meter_total = sum(meter[1] for meter in network_meters)
-            record = {
-                "iter": iteration,
-                "loss": sum(losses) / self.num_classes,
-                "network_pool_size": len(networks),
-                "net_acc": (sum(meter[0] for meter in network_meters) / meter_total
-                            if meter_total > 0 else 0.0),
-            }
-            history.append(record)
+            net_acc = (sum(meter[0] for meter in network_meters) / meter_total
+                       if meter_total > 0 else 0.0)
+            loss_sums.append(loss_sum)
+            history_meta.append((iteration, len(networks), net_acc))
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
                     f"[idm {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} nets={record['network_pool_size']} "
-                    f"net_acc={record['net_acc']:.4f}"
+                    f"loss={float(loss_sum) / self.num_classes:.4f} "
+                    f"nets={len(networks)} net_acc={net_acc:.4f}"
                 )
 
+        loss_totals = torch.stack(loss_sums).cpu().tolist()
+        history = [
+            {
+                "iter": iteration,
+                "loss": loss_total / self.num_classes,
+                "network_pool_size": pool_size,
+                "net_acc": net_acc,
+            }
+            for (iteration, pool_size, net_acc), loss_total in zip(history_meta, loss_totals)
+        ]
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {

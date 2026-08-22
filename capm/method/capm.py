@@ -176,6 +176,7 @@ class CAPMDistiller:
         images = self._initialize_images(channel, im_size)
         self.S_init = images.clone()
         self.S = nn.Parameter(images.to(self.device))
+        self._target_cache: Dict = {}
         if self.distributed:
             dist.broadcast(self.S.data, src=0)
         if self.optimizer_name == "sgd":
@@ -275,6 +276,12 @@ class CAPMDistiller:
         return images
 
     def _target(self, view: ViewKey, class_idx: int) -> Dict[str, torch.Tensor]:
+        # 目标在每类每步都会被用到；把 H2D 拷贝结果按 (view, class) 缓存，
+        # 避免 20000 步里反复搬运同一批 prototype/mean/std 张量（数值不变）。
+        key = (view, int(class_idx))
+        staged = self._target_cache.get(key)
+        if staged is not None:
+            return staged
         target = self.targets["views"][view]
         prototypes = target["prototypes"][class_idx].to(self.device)
         prototype_weights = target.get("prototype_weights")
@@ -282,19 +289,21 @@ class CAPMDistiller:
             # Backward-compatible fallback for hand-built unit-test targets;
             # production caches use the cluster masses from precompute_targets.
             prototype_weights = torch.ones(
-                target["prototypes"].shape[1],
+                prototypes.shape[0],
                 dtype=prototypes.dtype,
                 device=self.device,
             )
         else:
             prototype_weights = prototype_weights[class_idx].to(self.device)
-        return {
+        staged = {
             "feature_mean": target["feature_mean"].to(self.device),
             "feature_std": target["feature_std"].to(self.device),
             "class_mean": target["class_means"][class_idx].to(self.device),
             "prototypes": prototypes,
             "prototype_weights": prototype_weights,
         }
+        self._target_cache[key] = staged
+        return staged
 
     def _new_dm_network(self) -> nn.Module:
         seed = int(torch.randint(0, 2**31 - 1, (), generator=self.net_generator))
@@ -398,6 +407,42 @@ class CAPMDistiller:
         real_features = self.pool.forward_embed(net, real_images).detach()
         synthetic_features = self.pool.forward_embed(net, synthetic_images)
         return self._dm_feature_loss(real_features, synthetic_features)
+
+    def _dm_losses_batched(
+        self,
+        net: nn.Module,
+        owned_classes: List[int],
+        real_by_class: Dict[int, torch.Tensor],
+        augment_seeds: List,
+    ) -> torch.Tensor:
+        """各类 DM loss（[len(owned_classes)]），真实/合成两路前向各合并为一次。
+
+        增强仍按类用各自的 seed 逐类施加（采样到的变换与逐类循环完全一致），
+        前向在拼接后的大 batch 上跑一次，逐类损失在对应特征切片上用不变的
+        ``_dm_feature_loss`` 计算——与逐类循环的唯一差异是卷积/矩阵核在
+        不同 batch 形状下的浮点重结合误差。
+        """
+        real_augs: List[torch.Tensor] = []
+        syn_augs: List[torch.Tensor] = []
+        for class_idx in owned_classes:
+            real_images, synthetic_images = self._augment_pair(
+                real_by_class[class_idx].to(self.device),
+                self.S[class_idx * self.ipc:(class_idx + 1) * self.ipc],
+                seed=augment_seeds[class_idx],
+            )
+            real_augs.append(real_images)
+            syn_augs.append(synthetic_images)
+        real_features = self.pool.forward_embed(net, torch.cat(real_augs)).detach()
+        synthetic_features = self.pool.forward_embed(net, torch.cat(syn_augs))
+        batch_real = int(real_augs[0].shape[0])
+        losses = [
+            self._dm_feature_loss(
+                real_features[i * batch_real:(i + 1) * batch_real],
+                synthetic_features[i * self.ipc:(i + 1) * self.ipc],
+            )
+            for i in range(len(owned_classes))
+        ]
+        return torch.stack(losses)
 
     def _centroid_class_loss(
         self,
@@ -523,38 +568,56 @@ class CAPMDistiller:
                         for _ in range(self.num_classes)
                     ]
                 self.optimizer.zero_grad(set_to_none=True)
-                dm_total = 0.0
-                np_raw_total = 0.0
-                np_balanced_total = 0.0
-                did_backward = False
                 normalizer = self._loss_normalizer()
-                for class_idx, view in enumerate(sampled_views):
-                    if not self._owns_class(class_idx):
-                        continue
+                owned_classes = [
+                    class_idx
+                    for class_idx in range(self.num_classes)
+                    if self._owns_class(class_idx)
+                ]
+                if owned_classes:
+                    # DM：逐类增强（seed 与逐类循环一致）后拼成大 batch 一次前向，
+                    # 与逐类循环仅差卷积核在不同 batch 形状下的浮点重结合误差。
                     with nvtx_range("capm.dm_loss"):
-                        dm_loss = self._dm_class_loss(
-                            dm_net,
-                            class_idx,
-                            real_by_class[class_idx],
-                            augment_seeds[class_idx],
+                        dm_losses = self._dm_losses_batched(
+                            dm_net, owned_classes, real_by_class, augment_seeds
                         )
+                    # NP：各类采样到的 view 网络不同，无法合批，仍逐类前向；
+                    # balancer.apply 逐元素作用，stack 后一次调用与逐类调用等价。
                     with nvtx_range("capm.np_loss"):
-                        np_loss = self._centroid_class_loss(
-                            view,
-                            class_idx,
-                            augment_seed=augment_seeds[class_idx],
+                        np_raw = torch.stack(
+                            [
+                                self._centroid_class_loss(
+                                    sampled_views[class_idx],
+                                    class_idx,
+                                    augment_seed=augment_seeds[class_idx],
+                                )
+                                for class_idx in owned_classes
+                            ]
                         )
-                    balanced_np_loss = self._balanced_np_loss(np_loss)
+                    np_balanced = self._balanced_np_loss(np_raw)
+                    # 单次反向：梯度与各 loss 逐一 backward 的累加仅差浮点重结合。
                     with nvtx_range("capm.backward"):
                         self._backward(
-                            (dm_loss + self.lambda_np * balanced_np_loss) / normalizer
+                            (dm_losses.sum() + self.lambda_np * np_balanced.sum())
+                            / normalizer
                         )
-                    did_backward = True
-                    dm_total += float(dm_loss.detach())
-                    np_raw_total += float(np_loss.detach())
-                    np_balanced_total += float(balanced_np_loss.detach())
-                if not did_backward:
+                    # 每步一次 D2H 同步取总量（旧实现为每类 3 次 float()）。
+                    dm_total, np_raw_total, np_balanced_total = (
+                        torch.stack(
+                            [dm_losses.sum(), np_raw.sum(), np_balanced.sum()]
+                        )
+                        .detach()
+                        .double()
+                        .cpu()
+                        .tolist()
+                    )
+                else:
+                    # 该 rank 本轮不拥有任何类（distributed 边缘），仍需参与
+                    # all_reduce，反向一个零损失保持梯度张量存在。
                     self._backward(self.S.sum() * 0.0)
+                    dm_total = 0.0
+                    np_raw_total = 0.0
+                    np_balanced_total = 0.0
                 with nvtx_range("capm.sync"):
                     dm_total, np_raw_total, np_balanced_total = self._sync_distributed_step(
                         dm_total,

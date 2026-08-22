@@ -49,6 +49,14 @@ def greedy_prototype_loss(
     # Dynamic one-to-one matching inside the current view/class only. This
     # prevents multiple synthetic images from collapsing onto the same prototype
     # without persistent assignments across architectures or iterations.
+    #
+    # The greedy selection runs entirely on device: repeatedly take the global
+    # minimum of the masked cost matrix, then mask out the chosen row/column —
+    # no GPU→CPU sync and no Python element loop.  For distinct distances the
+    # selection is identical to the previous argsort + CPU-loop implementation;
+    # ties (identical rows, e.g. duplicated cluster-init images) may resolve
+    # differently, but the multiset of selected distances — and therefore the
+    # loss value — is tie-invariant.
     if features.shape[0] != prototypes.shape[0]:
         raise ValueError(
             "greedy prototype matching requires the same number of synthetic "
@@ -57,27 +65,20 @@ def greedy_prototype_loss(
     feature_dim = max(1, int(features.shape[-1]))
     distances = torch.cdist(features, prototypes).square() / feature_dim
     num_items = int(features.shape[0])
-    assigned_rows: set[int] = set()
-    assigned_cols: set[int] = set()
-    row_indices: list[int] = []
-    col_indices: list[int] = []
-    flat_order = torch.argsort(distances.detach().flatten()).cpu().tolist()
-    for flat_index in flat_order:
-        row = int(flat_index // num_items)
-        col = int(flat_index % num_items)
-        if row in assigned_rows or col in assigned_cols:
-            continue
-        assigned_rows.add(row)
-        assigned_cols.add(col)
+    masked = distances.detach().clone()
+    blocked = torch.finfo(masked.dtype).max
+    row_indices: list[torch.Tensor] = []
+    col_indices: list[torch.Tensor] = []
+    for _ in range(num_items):
+        flat_index = masked.argmin()
+        row = flat_index.div(num_items, rounding_mode="floor")
+        col = flat_index.remainder(num_items)
         row_indices.append(row)
         col_indices.append(col)
-        if len(row_indices) == num_items:
-            break
-    if len(row_indices) != num_items:
-        raise RuntimeError("greedy prototype matching failed to assign all pairs")
-
-    rows = torch.as_tensor(row_indices, dtype=torch.long, device=features.device)
-    cols = torch.as_tensor(col_indices, dtype=torch.long, device=features.device)
+        masked[row] = blocked
+        masked[:, col] = blocked
+    rows = torch.stack(row_indices)
+    cols = torch.stack(col_indices)
     return distances[rows, cols].mean()
 
 

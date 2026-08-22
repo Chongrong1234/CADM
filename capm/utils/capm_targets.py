@@ -409,6 +409,31 @@ def precompute_targets(
     return targets
 
 
+def move_targets_to_device(targets: dict, device) -> dict:
+    """把 targets["views"] 里的张量整体预搬到 device，返回 {view: entry}。
+
+    蒸馏热循环里按 view/class 取 target 时不再逐张量 H2D（每 class×step 曾搬
+    feature_mean/std、class_means、prototypes、prototype_weights 共 5 份）。
+    只搬这 5 个已知键；medoid_indices 等仅初始化期使用的键保持 CPU 原样。
+    固定簇数时 prototypes/prototype_weights 是 [C,K,D]/[C,K] 张量，
+    hdbscan_natural 变长时是 per-class 列表，两种结构都支持，值不变。
+    """
+    moved: dict = {}
+    keys = ("feature_mean", "feature_std", "class_means", "prototypes", "prototype_weights")
+    for view, target in targets["views"].items():
+        entry: dict = {}
+        for key in keys:
+            value = target.get(key)
+            if value is None:
+                entry[key] = None
+            elif torch.is_tensor(value):
+                entry[key] = value.to(device)
+            else:  # per-class 变长列表（hdbscan_natural）
+                entry[key] = [v.to(device) for v in value]
+        moved[view] = entry
+    return moved
+
+
 def _test_centroid_signature(
     pool: EmbedderPool,
     dataset_name: str,

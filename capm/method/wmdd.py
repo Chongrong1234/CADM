@@ -125,7 +125,8 @@ class WMDDDistiller(BaseDistiller):
             )
 
     def _class_images(self, class_idx: int) -> torch.Tensor:
-        return class_tensor_cache(self.dst_train, self.num_classes)[class_idx]
+        return class_tensor_cache(
+            self.dst_train, self.num_classes, device=self.device)[class_idx]
 
     @staticmethod
     def _accumulate_moments(
@@ -259,7 +260,12 @@ class WMDDDistiller(BaseDistiller):
             if self.use_batchnorm_matching
             else None
         )
-        history = []
+        # 只进 history 的标量延迟物化：每 iteration 存 detach 张量，打印点单次同步，
+        # 循环结束后一次性取回并重建 history（数值与原实现逐位一致）。
+        loss_records = []
+        barycenter_records = []
+        batchnorm_records = []
+        classification_records = []
 
         try:
             for iteration in range(1, int(self.dcfg["iterations"]) + 1):
@@ -302,27 +308,47 @@ class WMDDDistiller(BaseDistiller):
                 loss.backward()
                 image_optimizer.step()
 
-                record = {
-                    "iter": iteration,
-                    "loss": float(loss.detach()),
-                    "barycenter": float((barycenter_total / self.num_classes).detach()),
-                    "batchnorm": float((batchnorm_total / self.num_classes).detach()),
-                    "classification": float(
-                        (classification_total / self.num_classes).detach()
-                    ),
-                }
-                history.append(record)
+                loss_record = loss.detach()
+                barycenter_record = (barycenter_total / self.num_classes).detach()
+                batchnorm_record = (batchnorm_total / self.num_classes).detach()
+                classification_record = (classification_total / self.num_classes).detach()
+                loss_records.append(loss_record)
+                barycenter_records.append(barycenter_record)
+                batchnorm_records.append(batchnorm_record)
+                classification_records.append(classification_record)
                 if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                    loss_value, barycenter_value, batchnorm_value = torch.stack(
+                        [loss_record, barycenter_record, batchnorm_record]).cpu().tolist()
                     print(
                         f"[wmdd {iteration}/{self.dcfg['iterations']}] "
-                        f"loss={record['loss']:.4f} "
-                        f"barycenter={record['barycenter']:.4f} "
-                        f"batchnorm={record['batchnorm']:.4f}"
+                        f"loss={loss_value:.4f} "
+                        f"barycenter={barycenter_value:.4f} "
+                        f"batchnorm={batchnorm_value:.4f}"
                     )
         finally:
             if collector is not None:
                 collector.close()
 
+        # 循环结束后一次性取回并重建 history（键名、顺序、数值与原实现逐位一致）
+        loss_values = torch.stack(loss_records).cpu().tolist()
+        barycenter_values = torch.stack(barycenter_records).cpu().tolist()
+        batchnorm_values = torch.stack(batchnorm_records).cpu().tolist()
+        classification_values = torch.stack(classification_records).cpu().tolist()
+        history = [
+            {
+                "iter": iteration,
+                "loss": loss_value,
+                "barycenter": barycenter_value,
+                "batchnorm": batchnorm_value,
+                "classification": classification_value,
+            }
+            for iteration, (
+                loss_value, barycenter_value, batchnorm_value, classification_value
+            ) in enumerate(
+                zip(loss_values, barycenter_values, batchnorm_values, classification_values),
+                start=1,
+            )
+        ]
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {

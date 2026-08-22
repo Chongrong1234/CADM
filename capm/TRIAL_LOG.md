@@ -20,8 +20,11 @@ Main settings:
 - Pipeline seeds: `42, 43, 44`
 - Evaluation: `repeats=1` inside each pipeline seed
 - Distill iterations: 20000
-- Init: real images
-- Optimizer: SGD, image LR 1.0, image momentum 0.5
+- Init: cluster (2026-08-23: per-class clusters in well-trained ConvNet3IN-epoch200
+  embedding from `target_archs_official`; each synthetic image starts at the medoid
+  of a uniformly sampled, with-replacement cluster center; previously real images)
+- Optimizer: Adam, image LR 0.01 (2026-08-23: switched from SGD lr=1.0 momentum=0.5;
+  Adam lr needs a short-pilot sanity check before full queues)
 - DiffAugment: official, `color_crop_cutout_flip_scale_rotate`
 - Real batch per class: 256
 - Loss reduction: sum
