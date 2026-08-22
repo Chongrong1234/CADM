@@ -108,3 +108,17 @@ def load_method_config(method: str, user_config: Optional[str] = None,
 def load_recipe_config(path: str) -> Dict[str, Any]:
     """加载端到端实验配方。"""
     return _load_yaml(Path(path))
+
+
+def load_np_config(path: str, main_cfg: Mapping[str, Any]) -> Dict[str, Any]:
+    """加载 NP 正则即插即用配置，并从主配置继承 dataset/seed/normalization/ipc。
+
+    NP 配置是独立 YAML（不参与方法默认配置的严格合并），其中 pool /
+    precompute / lambda_np / prototype_matching / np_balance 等键由
+    method/np_regularizer.py 消费；dataset 等运行上下文始终跟随主配置，
+    保证原型缓存与当前数据管线一致。
+    """
+    np_cfg = _load_yaml(Path(path))
+    for key in ("dataset", "seed", "normalization", "ipc"):
+        np_cfg.setdefault(key, main_cfg[key])
+    return np_cfg

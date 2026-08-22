@@ -1,4 +1,14 @@
-"""CAFE: Learning to Condense Dataset by Aligning Features."""
+"""CAFE: Learning to Condense Dataset by Aligning Features.
+
+算法复刻官方实现（https://github.com/kaiwang960112/CAFE, distill.py）：
+- 分层特征对齐：每个卷积块 ReLU 输出 + 末端池化输出（官方 f1..f4），
+  类均值 MSE(sum)，层权重 [0.1, ..., 1.0, 1.0]（官方 first..fourth_weight 默认值）；
+- 判别损失：仅末层，合成类中心与真实类中心的 MSE(sum)，加上
+  beta * CE(sum)（真实样本特征与合成类中心的点积作为 logits）；
+- 动态双层优化：内层嵌套在外层中——每步更新一次合成图像、随后在合成集上
+  训练网络；外层在网络真实精度最近窗口极差 < outer_tolerance 时退出，
+  内层在最近窗口极差 > inner_tolerance 时退出（官方 lambda_1/lambda_2）。
+"""
 
 import json
 from collections import deque
@@ -11,27 +21,45 @@ from torch import nn
 
 from model.nets import get_net
 from registry import register_method
-from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
+from utils.diffaugment import (
+    DiffAugmentParams,
+    diff_augment_official,
+    diff_augment_official_siamese,
+)
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
 from .gradient_matching import SiameseDiffAugment
 
+# 官方 distill.py 中 watcher 窗口大小（10）与查询集大小（每类 128 张）为硬编码。
+_WATCH_WINDOW = 10
+_WATCH_PER_CLASS = 128
+
 
 @contextmanager
 def _record_features(net: nn.Module) -> Iterator[list[torch.Tensor]]:
-    """Record one output per convolution block, excluding the classifier."""
+    """Record block-wise features: each conv block's ReLU output plus the final
+    average-pooling output, excluding the classifier (官方 ConvNet 的 f1..f4)。"""
     if not hasattr(net, "get_last_layer"):
         raise ValueError("CAFE requires a network that exposes get_last_layer()")
     last_layer = net.get_last_layer()
-    blocks = [
+    pools = [
         module for module in net.modules()
         if module is not net
         and module is not last_layer
         and isinstance(module, (nn.AvgPool2d, nn.AdaptiveAvgPool2d))
     ]
+    if not pools:
+        raise ValueError("CAFE requires convolution blocks ending in average pooling")
+    blocks = [
+        module for module in net.modules()
+        if module is not net
+        and module is not last_layer
+        and isinstance(module, nn.ReLU)
+    ]
     if not blocks:
         raise ValueError("CAFE requires convolution blocks ending in average pooling")
+    blocks.append(pools[-1])
 
     outputs: list[torch.Tensor] = []
     hooks = [
@@ -102,6 +130,18 @@ class CAFEDistiller(BaseDistiller):
         params = self.augment.sample(*real_images.shape[-2:])
         return self.augment.apply(real_images, params), self.augment.apply(synthetic_images, params)
 
+    def _augment_inner(self, images: torch.Tensor) -> torch.Tensor:
+        """官方内层训练在合成图像上施加 DSA（非 Siamese）增强。"""
+        if not self.use_dsa:
+            return images
+        strategy = str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate"))
+        if self.diffaug_impl == "official":
+            return diff_augment_official(images, strategy, params=self.official_aug_params)
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*images.shape[-2:])
+        return self.augment.apply(images, params)
+
     def _matching_and_discrimination_loss(
         self,
         net: nn.Module,
@@ -109,10 +149,12 @@ class CAFEDistiller(BaseDistiller):
         labels: torch.Tensor,
         real_by_class,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Compute CAFE's layer-wise feature alignment and contrastive loss."""
+        """Compute CAFE's layer-wise feature alignment and discrimination loss."""
         net.requires_grad_(False)
         real_means = []
         synthetic_means = []
+        real_last_features = []
+        real_last_labels = []
         for class_idx in range(self.num_classes):
             real = real_by_class[class_idx].to(self.device)
             synthetic = images[labels == class_idx]
@@ -121,48 +163,28 @@ class CAFEDistiller(BaseDistiller):
             _, syn_features = _forward_features(net, synthetic)
             real_means.append([mean.detach() for mean in _feature_means(real_features)])
             synthetic_means.append(_feature_means(syn_features))
+            real_last_features.append(real_features[-1].flatten(start_dim=1).detach())
+            real_last_labels.append(torch.full(
+                (real.shape[0],), class_idx, dtype=torch.long, device=self.device))
 
+        # 官方层权重：first/second_weight=1.0 作用于靠后的两层，third/fourth=0.1 作用于靠前层。
+        num_layers = len(real_means[0])
+        layer_weights = [0.1] * (num_layers - 2) + [1.0, 1.0]
         feature_loss = images.new_zeros(())
-        discrimination_loss = images.new_zeros(())
-        temperature = float(self.cfg["temperature"])
-        for layer_idx in range(len(real_means[0])):
+        for layer_idx, weight in enumerate(layer_weights):
             real_layer = torch.stack([means[layer_idx] for means in real_means])
             syn_layer = torch.stack([means[layer_idx] for means in synthetic_means])
-            feature_loss = feature_loss + (real_layer - syn_layer).pow(2).sum()
+            feature_loss = feature_loss + weight * (real_layer - syn_layer).pow(2).sum()
 
-            real_normalized = F.normalize(real_layer, dim=1, eps=1e-8)
-            syn_normalized = F.normalize(syn_layer, dim=1, eps=1e-8)
-            logits = syn_normalized @ real_normalized.T / temperature
-            targets = torch.arange(self.num_classes, device=self.device)
-            discrimination_loss = discrimination_loss + F.cross_entropy(logits, targets)
+        # 判别损失（仅末层）：类中心 MSE + beta * 以合成类中心为原型的真实样本 CE(sum)。
+        synthetic_centers = torch.stack([means[-1] for means in synthetic_means])
+        real_centers = torch.stack([means[-1] for means in real_means])
+        logits = torch.cat(real_last_features) @ synthetic_centers.t()
+        discrimination_loss = (synthetic_centers - real_centers).pow(2).sum() + float(
+            self.cfg["beta"]) * F.cross_entropy(
+                logits, torch.cat(real_last_labels), reduction="sum")
 
         return feature_loss, discrimination_loss
-
-    @torch.no_grad()
-    def _prototype_accuracy(
-        self,
-        net: nn.Module,
-        images: torch.Tensor,
-        labels: torch.Tensor,
-        real_by_class,
-    ) -> float:
-        """Measure outer-loop convergence with a synthetic feature classifier."""
-        net.requires_grad_(False)
-        _, synthetic_features = _forward_features(net, images)
-        synthetic_last = synthetic_features[-1].flatten(start_dim=1)
-        prototypes = torch.stack([
-            synthetic_last[labels == class_idx].mean(dim=0)
-            for class_idx in range(self.num_classes)
-        ])
-        correct = 0
-        total = 0
-        for class_idx in range(self.num_classes):
-            real = real_by_class[class_idx].to(self.device)
-            _, real_features = _forward_features(net, real)
-            distances = torch.cdist(real_features[-1].flatten(start_dim=1), prototypes)
-            correct += int(distances.argmin(dim=1).eq(class_idx).sum())
-            total += real.shape[0]
-        return correct / max(1, total)
 
     @torch.no_grad()
     def _network_accuracy(self, net: nn.Module, real_by_class) -> float:
@@ -176,16 +198,28 @@ class CAFEDistiller(BaseDistiller):
             total += real.shape[0]
         return correct / max(1, total)
 
+    def _watch_batch(self):
+        return real_batch_per_class(
+            self.dst_train,
+            self.num_classes,
+            _WATCH_PER_CLASS,
+            generator=self.generator,
+        )
+
     def _outer_loop(
         self,
         net: nn.Module,
         image_optimizer: torch.optim.Optimizer,
+        network_optimizer: torch.optim.Optimizer,
         images: torch.Tensor,
         labels: torch.Tensor,
-    ) -> tuple[float, float, int]:
+    ) -> tuple[float, float, int, int]:
+        """官方动态外层：每步更新一次图像（内层嵌套训练网络），
+        网络真实精度最近窗口极差 < outer_tolerance 时退出；outer_max_steps 为安全上限。"""
         accuracies = deque(maxlen=int(self.cfg["outer_window"]))
         latest_match = 0.0
         latest_discrimination = 0.0
+        inner_steps_total = 0
         for step in range(1, int(self.cfg["outer_max_steps"]) + 1):
             real_by_class = real_batch_per_class(
                 self.dst_train,
@@ -196,20 +230,20 @@ class CAFEDistiller(BaseDistiller):
             image_optimizer.zero_grad(set_to_none=True)
             matching, discrimination = self._matching_and_discrimination_loss(
                 net, images, labels, real_by_class)
-            loss = matching + float(self.cfg["beta"]) * discrimination
+            loss = matching + discrimination
             loss.backward()
             image_optimizer.step()
             latest_match = float(matching.detach())
             latest_discrimination = float(discrimination.detach())
 
-            accuracy = self._prototype_accuracy(net, images, labels, real_by_class)
-            accuracies.append(accuracy)
+            accuracies.append(self._network_accuracy(net, self._watch_batch()))
             if (
                 len(accuracies) == accuracies.maxlen
-                and max(accuracies) - min(accuracies) <= float(self.cfg["outer_tolerance"])
+                and max(accuracies) - min(accuracies) < float(self.cfg["outer_tolerance"])
             ):
-                return latest_match, latest_discrimination, step
-        return latest_match, latest_discrimination, int(self.cfg["outer_max_steps"])
+                return latest_match, latest_discrimination, step, inner_steps_total
+            inner_steps_total += self._inner_loop(net, network_optimizer, images, labels)
+        return latest_match, latest_discrimination, int(self.cfg["outer_max_steps"]), inner_steps_total
 
     def _inner_loop(
         self,
@@ -218,27 +252,22 @@ class CAFEDistiller(BaseDistiller):
         images: torch.Tensor,
         labels: torch.Tensor,
     ) -> int:
+        """官方动态内层：在合成集上训练网络，
+        真实精度最近窗口极差 > inner_tolerance 时退出；inner_max_steps 为安全上限。"""
         net.requires_grad_(True)
-        previous_accuracy = None
+        accuracies = deque(maxlen=_WATCH_WINDOW)
         for step in range(1, int(self.cfg["inner_max_steps"]) + 1):
             network_optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(net(images.detach()), labels)
+            loss = F.cross_entropy(net(self._augment_inner(images.detach())), labels)
             loss.backward()
             network_optimizer.step()
 
-            real_by_class = real_batch_per_class(
-                self.dst_train,
-                self.num_classes,
-                int(self.dcfg["batch_real_per_class"]),
-                generator=self.generator,
-            )
-            accuracy = self._network_accuracy(net, real_by_class)
+            accuracies.append(self._network_accuracy(net, self._watch_batch()))
             if (
-                previous_accuracy is not None
-                and accuracy - previous_accuracy >= float(self.cfg["inner_tolerance"])
+                len(accuracies) == accuracies.maxlen
+                and max(accuracies) - min(accuracies) > float(self.cfg["inner_tolerance"])
             ):
                 return step
-            previous_accuracy = accuracy
         return int(self.cfg["inner_max_steps"])
 
     def _adjust_image_lr(self, image_optimizer: torch.optim.Optimizer, iteration: int) -> None:
@@ -276,12 +305,11 @@ class CAFEDistiller(BaseDistiller):
                 momentum=float(self.cfg["network_momentum"]),
                 weight_decay=float(self.cfg["network_weight_decay"]),
             )
-            matching, discrimination, outer_steps = self._outer_loop(
-                net, image_optimizer, images, labels)
-            inner_steps = self._inner_loop(net, network_optimizer, images, labels)
+            matching, discrimination, outer_steps, inner_steps = self._outer_loop(
+                net, image_optimizer, network_optimizer, images, labels)
             record = {
                 "iter": iteration,
-                "loss": matching + float(self.cfg["beta"]) * discrimination,
+                "loss": matching + discrimination,
                 "feature_alignment": matching,
                 "discrimination": discrimination,
                 "outer_steps": outer_steps,

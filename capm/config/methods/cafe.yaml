@@ -8,19 +8,18 @@ ipc: 10
 model: ConvNet
 init: noise
 beta: 0.01
-temperature: 0.1
 dsa: false
 dsa_strategy: none
 dsa_pad: 4
 diffaug_impl: official
-outer_max_steps: 10
+outer_max_steps: 100
 outer_window: 10
 outer_tolerance: 0.04
 inner_max_steps: 50
 inner_tolerance: 0.03
 network_lr: 0.01
-network_momentum: 0.9
-network_weight_decay: 0.0005
+network_momentum: 0.0
+network_weight_decay: 0.0
 
 distill:
   iterations: 2000

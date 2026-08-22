@@ -6,7 +6,7 @@ seed: 42
 
 ipc: 10
 model: ConvNet
-init: noise
+init: mix
 factor: 2
 decode_type: single
 decoder_pad_value: 0.0
@@ -17,7 +17,8 @@ smooth_start_iteration: 2000
 smooth_factor: 0.99
 history_prototype_weight: 0.2
 dsa: true
-dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_strategy: color_crop_flip_scale_rotate   # 评测阶段增强（官方 mixup=cut 时移除 cutout）
+distill_dsa_strategy: color_crop_cutout      # 蒸馏阶段增强（官方 aug_type，全量施加）
 dsa_pad: 4
 diffaug_impl: official
 

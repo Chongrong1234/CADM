@@ -15,14 +15,16 @@ initial_networks: 3
 network_pool_size: 100
 network_generate_interval: 30
 network_push_num: 1
-match_networks: 2
+match_networks: 1
 train_networks: 2
 network_train_steps: 10
 network_train_batch: 256
 network_lr: 0.01
-network_momentum: 0.0
-network_weight_decay: 0.0
+network_momentum: 0.9
+network_weight_decay: 0.0005
 easy_real_topk: 0
+syn_ce: true
+ce_weight: 0.5
 
 distill:
   iterations: 20000

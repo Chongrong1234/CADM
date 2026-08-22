@@ -1,4 +1,11 @@
-"""Herding（贪心类均值逼近）coreset：移植自 DeepCore（methods/herding.py），本地维护。"""
+"""Herding（贪心类均值逼近）coreset：移植自 DeepCore（methods/herding.py），本地维护。
+
+与 DeepCore 源码的唯一差异在 herding() 的选择方向：DeepCore 用 argmax(dist)
+选取距残差 (i+1)*mu - sum(已选) 最远的样本，与其论文描述（"minimize distance
+between two centers"）及经典 herding（Welling 2009 / iCaRL）相反，导致 coreset
+劣于随机（DeepCore 论文 ImageNet 表中 herding 亦远低于 random）。此处修正为
+argmin(dist)：每步选取最接近残差的样本，使已选均值逼近类均值。
+"""
 
 import numpy as np
 import torch
@@ -83,7 +90,8 @@ class Herding(EarlyTrain):
                     print("| Selecting [%3d/%3d]" % (i + 1, budget))
                 dist = self.metric(((i + 1) * mu - torch.sum(matrix[select_result], dim=0)).view(1, -1),
                                    matrix[~select_result])
-                p = torch.argmax(dist).item()
+                # 选最接近残差的样本使已选均值逼近 mu（经典 herding）；DeepCore 源码此处为 argmax，方向相反
+                p = torch.argmin(dist).item()
                 p = indices[~select_result][p]
                 select_result[p] = True
         if index is None:

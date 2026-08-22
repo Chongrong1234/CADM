@@ -22,6 +22,8 @@ def parse_args():
     parser.add_argument("--config", default=None, help="optional user config to merge")
     parser.add_argument("--override", action="append", default=[],
                         help="strict key=value override, may be repeated")
+    parser.add_argument("--np", dest="np_config", default=None,
+                        help="optional NP regularizer config (config/np_*.yaml)")
     parser.add_argument("--device", default="cuda")
     return parser.parse_args()
 
@@ -29,6 +31,10 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = load_method_config(args.method, user_config=args.config, overrides=args.override)
+    if args.np_config:
+        from utils.config import load_np_config
+
+        cfg["np"] = load_np_config(args.np_config, cfg)
     set_seeds(int(cfg.get("seed", 0)))
     device = args.device
 

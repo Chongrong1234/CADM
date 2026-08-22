@@ -1,7 +1,7 @@
 """IDM: Improved Distribution Matching for Dataset Condensation."""
 
 import json
-from typing import List
+from typing import List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -31,6 +31,8 @@ class IDMDistiller(BaseDistiller):
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
         self.use_dsa = bool(self.cfg.get("dsa", True))
         self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
+        self.syn_ce = bool(self.cfg.get("syn_ce", True))
+        self.ce_weight = float(self.cfg.get("ce_weight", 0.5))
         self.official_aug_params = DiffAugmentParams()
         self.augment = SiameseDiffAugment(
             str(self.cfg["dsa_strategy"]),
@@ -100,24 +102,42 @@ class IDMDistiller(BaseDistiller):
     def _distribution_loss(
         self,
         nets: List[nn.Module],
+        meters: List[List[int]],
         real_images: torch.Tensor,
         synthetic_images: torch.Tensor,
+        class_idx: int,
     ) -> torch.Tensor:
         total = synthetic_images.new_zeros(())
-        for net in nets:
+        for net, meter in zip(nets, meters):
             net.eval()
             net.requires_grad_(False)
             real_features = EmbedderPool.forward_embed(net, real_images).detach()
             synthetic_features = EmbedderPool.forward_embed(net, synthetic_images)
-            total = total + (
+            loss = (
                 real_features.mean(dim=0) - synthetic_features.mean(dim=0)
             ).pow(2).sum()
+            if self.syn_ce:
+                # Class-aware regularization (IDM Eq. 4): CE on synthetic images,
+                # weighted by the sampled network's real-data training accuracy.
+                logits = net(synthetic_images)
+                if self.ipc > 1 or int(logits.detach().argmax()) != class_idx:
+                    weight = meter[0] / meter[1] if meter[1] > 0 else 0.0
+                    targets = torch.full(
+                        (synthetic_images.shape[0],),
+                        class_idx,
+                        dtype=torch.long,
+                        device=self.device,
+                    )
+                    loss = loss + self.ce_weight * weight * F.cross_entropy(
+                        logits, targets)
+            total = total + loss
         return total / len(nets)
 
     def _update_networks(
         self,
         nets: List[nn.Module],
         optimizers: List[torch.optim.Optimizer],
+        meters: Optional[List[List[int]]] = None,
     ) -> None:
         selected = torch.randperm(len(nets), generator=self.generator)[
             :min(int(self.cfg["train_networks"]), len(nets))
@@ -130,15 +150,21 @@ class IDMDistiller(BaseDistiller):
                 real_images, labels = self._random_real_batch(
                     int(self.cfg["network_train_batch"]))
                 optimizer.zero_grad(set_to_none=True)
-                loss = F.cross_entropy(net(real_images), labels)
+                logits = net(real_images)
+                loss = F.cross_entropy(logits, labels)
                 loss.backward()
                 optimizer.step()
+                if meters is not None:
+                    meters[index][0] += int(
+                        (logits.detach().argmax(dim=1) == labels).sum())
+                    meters[index][1] += int(labels.numel())
 
     def _refresh_network_pool(
         self,
         iteration: int,
         nets: List[nn.Module],
         optimizers: List[torch.optim.Optimizer],
+        meters: Optional[List[List[int]]] = None,
     ) -> None:
         interval = int(self.cfg["network_generate_interval"])
         if interval <= 0:
@@ -149,9 +175,13 @@ class IDMDistiller(BaseDistiller):
             if len(nets) >= int(self.cfg["network_pool_size"]):
                 nets.pop(0)
                 optimizers.pop(0)
+                if meters is not None:
+                    meters.pop(0)
             net, optimizer = self._new_network()
             nets.append(net)
             optimizers.append(optimizer)
+            if meters is not None:
+                meters.append([0, 0])
 
     def distill(self):
         images, labels = init_syn_from_real(
@@ -172,18 +202,22 @@ class IDMDistiller(BaseDistiller):
         )
         networks: List[nn.Module] = []
         network_optimizers: List[torch.optim.Optimizer] = []
+        network_meters: List[List[int]] = []
         for _ in range(int(self.cfg["initial_networks"])):
             net, optimizer = self._new_network()
             networks.append(net)
             network_optimizers.append(optimizer)
+            network_meters.append([0, 0])
 
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
-            self._refresh_network_pool(iteration, networks, network_optimizers)
+            self._refresh_network_pool(
+                iteration, networks, network_optimizers, network_meters)
             match_indices = torch.randperm(len(networks), generator=self.generator)[
                 :min(int(self.cfg["match_networks"]), len(networks))
             ].tolist()
             matching_networks = [networks[index] for index in match_indices]
+            matching_meters = [network_meters[index] for index in match_indices]
             real_by_class = real_batch_per_class(
                 self.dst_train,
                 self.num_classes,
@@ -202,22 +236,27 @@ class IDMDistiller(BaseDistiller):
 
                 image_optimizer.zero_grad(set_to_none=True)
                 loss = self._distribution_loss(
-                    matching_networks, real_images, synthetic_images)
+                    matching_networks, matching_meters, real_images,
+                    synthetic_images, class_idx)
                 loss.backward()
                 image_optimizer.step()
                 losses.append(float(loss.detach()))
 
-            self._update_networks(networks, network_optimizers)
+            self._update_networks(networks, network_optimizers, network_meters)
+            meter_total = sum(meter[1] for meter in network_meters)
             record = {
                 "iter": iteration,
                 "loss": sum(losses) / self.num_classes,
                 "network_pool_size": len(networks),
+                "net_acc": (sum(meter[0] for meter in network_meters) / meter_total
+                            if meter_total > 0 else 0.0),
             }
             history.append(record)
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
                     f"[idm {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} nets={record['network_pool_size']}"
+                    f"loss={record['loss']:.4f} nets={record['network_pool_size']} "
+                    f"net_acc={record['net_acc']:.4f}"
                 )
 
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:

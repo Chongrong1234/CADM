@@ -19,10 +19,10 @@ Usage inside any distiller that optimizes synthetic images directly:
         np_reg.finish_step(float(main_loss.detach()))
 
 The caller owns augmentation (so the NP branch sees the same augmented view as
-the main branch) and reports the main-loss total once per step for balancing.
+the main branch) and reports the main-loss total (summed over classes, matching
+CAPM's dm_total convention) once per step for balancing.
 """
 
-import os
 from typing import Dict
 
 import torch
@@ -36,15 +36,6 @@ from loss.capm import (
 )
 from model.embedder_pool import EmbedderPool, ViewKey
 from utils.capm_targets import _locked_cache, precompute_targets
-
-from loss.capm import (
-    ema_tanh_balanced_loss,
-    greedy_prototype_loss,
-    nearest_prototype_loss,
-    random_prototype_loss,
-    soft_weighted_prototype_loss,
-)
-from model.embedder_pool import EmbedderPool, ViewKey
 
 
 class NPRegularizer:
@@ -167,7 +158,12 @@ class NPRegularizer:
         return total
 
     def finish_step(self, main_loss_total: float) -> None:
-        """Update the balancing EMAs; call once per optimizer step."""
+        """Update the balancing EMAs; call once per optimizer step.
+
+        ``main_loss_total`` must be the main loss summed over classes (CAPM's
+        dm_total convention); callers with mean-reduced main losses must
+        multiply back by num_classes.
+        """
         if not self.balance_enabled:
             return
         dm_mean = float(main_loss_total) / self.num_classes

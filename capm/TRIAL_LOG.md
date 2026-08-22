@@ -120,6 +120,40 @@ Baseline protocol note:
 - Do not use the old seed42 + 20-repeat baseline records for current comparison.
 - Re-run baselines through the 3-seed pipeline only.
 
+(2026-08-21) HDBSCAN natural-cluster-count (hdbnat) ablation, random assignment, `np_balance` on:
+
+| Method | Seed 42 | Seed 43 | Seed 44 | Mean | Sample Std |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `capm_hdbnat_random_l500` | 43.94 | 43.11 | 43.21 | 43.42 | 0.45 |
+| `capm_hdbnat_random_l100` | 49.66 | 50.08 | 50.61 | 50.12 | 0.48 |
+| `capm_hdbnat_random_l020` | 50.08 | 50.22 | 50.02 | 50.11 | 0.10 |
+
+(2026-08-21) Official-baseline reproduction, strict 3-seed pipeline (sheet rows 47-62). Ours vs base.PNG (CIFAR-10 IPC10):
+
+| Method | Ours | Official | Note |
+| --- | ---: | ---: | --- |
+| `dc` | 44.83±0.94 | 44.9±0.5 | match |
+| `dsa` | 50.99±0.72 | 52.1±0.5 | -1.1 |
+| `dcc` | 48.31±0.79 | 49.4±0.5 | -1.1 |
+| `dsac` | 50.83±0.65 | — | DCC+DSA combo |
+| `cafe` | 39.92±0.74 | 46.3±0.6 | -6.4 |
+| `cafe_dsa` | 46.83±0.62 | — | |
+| `datadam` | 39.96±1.96 | — | |
+| `idm` | 50.47±1.08 | 58.6±0.1 | -8.1 |
+| `iid` | 48.26±1.26 | 59.9±0.1 | -11.6 |
+| `m3d` | 41.37±0.28 | 63.5±0.2 | -22, reproduction suspect |
+| `optical` | 49.29±0.43 | — | |
+| `wmdd` | 22.58±1.06 | — | |
+| `idc` | 46.30±0.55 | — | |
+| `herding` | 11.80±2.46 | 31.6±0.7 | below random, suspect |
+| `kcenter` | 21.07±2.83 | 14.7±0.7 | official cell itself anomalous |
+
+Gradient-matching family (dc/dsa/dcc/dsac) and dm land close to official; several distribution/feature-matching methods underperform their papers under our unified protocol (notably m3d, iid, idm, cafe); herding falls below random — worth a config review before citing.
+
+Reference (fixed 10 prototypes/class, recursive-bisect HDBSCAN, random): λ5 = 44.10±1.01, λ1 = 50.51±0.48, λ02 = 50.30±0.37.
+Readout: natural cluster counts track the fixed-10 variant closely at the meaningful settings (λ1: -0.39; λ02: -0.19; λ5: -0.68 in the collapsed regime). Letting HDBSCAN pick the cluster count (mostly 1-3 per class per view) does not beat forcing exactly IPC prototypes.
+Logs: `/root/autodl-tmp/CADM_logs/hdbnat_3seed/`; sheet: maintable rows 43-46.
+
 ## Obsolete Trial Notes
 
 Old CAPM protocol:

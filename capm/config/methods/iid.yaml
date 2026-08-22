@@ -15,7 +15,7 @@ initial_networks: 3
 network_pool_size: 100
 network_generate_interval: 30
 network_push_num: 1
-match_networks: 2
+match_networks: 1
 train_networks: 2
 network_train_steps: 10
 network_train_batch: 256
@@ -25,10 +25,16 @@ network_weight_decay: 0.0005
 easy_real_topk: 0
 inter_feature_weight: 0.03
 auxiliary_dispersion_weight: 0.01
+# Official --aug: tiled 2x2 init + per-iteration quadrant expansion (x4 samples)
+partition_augment: true
+# Official --syn_ce --ce_weight 0.5
+syn_ce: true
+ce_weight: 0.5
 
 auxiliary_pool:
   archs: [ResNet18]
-  checkpoint_epochs: [200]
+  # Official pre_model.py trains the auxiliary ResNet18 for 40 epochs
+  checkpoint_epochs: [40]
   ckpt_dir: checkpoints/embedders_official
 
 distill:

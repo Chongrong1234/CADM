@@ -15,6 +15,7 @@ from utils.capm_targets import precompute_targets, precompute_test_centroids
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
 from .gradient_matching import SiameseDiffAugment
+from .idc import MultiFormation
 
 
 def _multi_kernel_mmd(
@@ -22,10 +23,13 @@ def _multi_kernel_mmd(
     synthetic: torch.Tensor,
     scales: list[float],
 ) -> torch.Tensor:
-    """Biased multi-kernel MMD with data-dependent RBF bandwidth."""
+    """Biased multi-kernel MMD with the official M3D RBF bandwidth heuristic."""
     joined = torch.cat((real.detach(), synthetic.detach()), dim=0)
     distances = torch.pdist(joined).square()
-    bandwidth = distances.median().clamp_min(1e-6)
+    # Official M3D (m3dloss.py) uses the mean of the off-diagonal pairwise
+    # squared distances of the joint batch, which equals the mean over the
+    # pdist entries.
+    bandwidth = distances.mean().clamp_min(1e-6)
 
     def kernel(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
         squared = torch.cdist(left, right).square()
@@ -59,8 +63,15 @@ class RandomFeatureDistiller(BaseDistiller):
         if self.loss_reduction not in {"mean", "sum"}:
             raise ValueError("loss_reduction must be 'mean' or 'sum'")
         self.official_aug_params = DiffAugmentParams()
+        # Condensation-time augmentation defaults to ``dsa_strategy`` (which
+        # also drives evaluation); methods like official M3D use a lighter
+        # strategy during distillation and set ``distill_dsa_strategy``.
+        self.distill_dsa_strategy = str(self.cfg.get(
+            "distill_dsa_strategy",
+            self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate"),
+        ))
         self.augment = SiameseDiffAugment(
-            str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+            self.distill_dsa_strategy,
             int(self.cfg.get("dsa_pad", 4)),
             self.generator,
         )
@@ -79,7 +90,7 @@ class RandomFeatureDistiller(BaseDistiller):
             return image_batches
         if self.diffaug_impl == "official":
             seed = int(torch.randint(0, 100000, (), generator=self.generator))
-            strategy = str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate"))
+            strategy = self.distill_dsa_strategy
             return tuple(
                 diff_augment_official(
                     images,
@@ -176,6 +187,9 @@ class RandomFeatureDistiller(BaseDistiller):
             loss.backward()
             image_optimizer.step()
             if self.np_reg is not None:
+                # finish_step expects the main-loss total summed over classes.
+                if self.loss_reduction == "mean":
+                    main_loss_value *= self.num_classes
                 self.np_reg.finish_step(main_loss_value)
 
             record = {"iter": iteration, "loss": float(loss.detach())}
@@ -435,7 +449,43 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
 
 @register_method("m3d", "distiller")
 class M3D(RandomFeatureDistiller):
-    """Dataset Condensation by Minimizing MMD."""
+    """Dataset Condensation by Minimizing Maximum Mean Discrepancy.
+
+    Mirrors the official implementation (Hansong-Zhang/M3D): one frozen random
+    encoder serves ``ipm`` consecutive iterations, each class takes its own
+    optimizer step, and stored synthetic images are expanded by the IDC-style
+    factor decoder (factor x factor crops upsampled to full size) both during
+    matching and in the returned artifact.
+    """
+
+    def __init__(self, args, dst_train, dst_test, device):
+        super().__init__(args, dst_train, dst_test, device)
+        self.factor = int(self.cfg.get("factor", 2))
+        if self.factor < 1:
+            raise ValueError("M3D factor 必须不小于 1")
+        self.ipm = int(self.cfg.get("ipm", 5))
+        if self.ipm < 1:
+            raise ValueError("M3D ipm 必须为正数")
+        # Images live in normalized pixel space, so the dataset mean (0.0) is a
+        # neutral pad value; CIFAR-10 (32x32) with factor 2 needs no padding.
+        self.decoder = MultiFormation(
+            self.factor,
+            "single",
+            self.im_size,
+            0.0,
+            self.generator,
+        )
+        # Official M3D applies DiffAug(color+crop+cutout) to every batch at
+        # condensation time, i.e. the multi-op ("M") augmentation mode.
+        self.official_aug_params = DiffAugmentParams(aug_mode="M")
+        info = self.cfg["dataset_info"]
+        self.image_min = None
+        self.image_max = None
+        if "mean" in info and "std" in info:
+            mean = torch.as_tensor(info["mean"], dtype=torch.float32, device=self.device)
+            std = torch.as_tensor(info["std"], dtype=torch.float32, device=self.device)
+            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
+            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
 
     def feature_loss(self, real: torch.Tensor, synthetic: torch.Tensor) -> torch.Tensor:
         return _multi_kernel_mmd(
@@ -443,3 +493,94 @@ class M3D(RandomFeatureDistiller):
             synthetic,
             [float(scale) for scale in self.cfg.get("kernel_scales", [0.5, 1.0, 2.0])],
         )
+
+    def _decoded_class(
+        self,
+        images: torch.Tensor,
+        labels: torch.Tensor,
+        class_idx: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        selected = images[labels == class_idx]
+        selected_labels = labels[labels == class_idx]
+        return self.decoder.decode(selected, selected_labels, bound=-1)
+
+    def distill(self):
+        images, labels = init_syn_from_real(
+            self.dst_train,
+            self.num_classes,
+            self.ipc,
+            self.channel,
+            self.im_size,
+            generator=self.generator,
+            init=str(self.cfg.get("init", "real")),
+            factor=self.factor,
+        )
+        images = nn.Parameter(images.to(self.device))
+        labels = labels.to(self.device)
+        image_optimizer = torch.optim.SGD(
+            [images],
+            lr=float(self.dcfg["image_lr"]),
+            momentum=float(self.cfg.get("image_momentum", 0.5)),
+        )
+        net = None
+        history = []
+        for iteration in range(1, int(self.dcfg["iterations"]) + 1):
+            if net is None or (iteration - 1) % self.ipm == 0:
+                net = self._new_network()
+            real_by_class = real_batch_per_class(
+                self.dst_train,
+                self.num_classes,
+                int(self.dcfg["batch_real_per_class"]),
+                generator=self.generator,
+                device=self.device,
+            )
+            losses = []
+            for class_idx in range(self.num_classes):
+                real = real_by_class[class_idx].to(self.device)
+                synthetic, _ = self._decoded_class(images, labels, class_idx)
+                real, synthetic = self._augment_pair(real, synthetic)
+                real_features = EmbedderPool.forward_embed(net, real).detach()
+                synthetic_features = EmbedderPool.forward_embed(net, synthetic)
+                loss = self.feature_loss(real_features, synthetic_features)
+                image_optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                image_optimizer.step()
+                losses.append(float(loss.detach()))
+            if self.image_min is not None and self.image_max is not None:
+                with torch.no_grad():
+                    images.copy_(
+                        torch.maximum(
+                            torch.minimum(images, self.image_max),
+                            self.image_min,
+                        )
+                    )
+
+            record = {"iter": iteration, "loss": sum(losses) / self.num_classes}
+            history.append(record)
+            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                print(f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
+                      f"loss={record['loss']:.4f}")
+
+        # Official evaluation trains on the decoded (factor-expanded) set.
+        decoded_images = []
+        decoded_labels = []
+        with torch.no_grad():
+            for class_idx in range(self.num_classes):
+                output, output_labels = self._decoded_class(images, labels, class_idx)
+                decoded_images.append(output)
+                decoded_labels.append(output_labels)
+        output_images = torch.cat(decoded_images)
+        output_labels = torch.cat(decoded_labels)
+
+        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+            json.dump(history, file, ensure_ascii=False, indent=1)
+        return {
+            "images": output_images.detach().cpu(),
+            "labels": output_labels.detach().cpu(),
+            "info": {
+                "final_loss": history[-1]["loss"],
+                "iterations": int(self.dcfg["iterations"]),
+                "stored_ipc": self.ipc,
+                "expanded_samples": int(output_images.shape[0]),
+            },
+        }

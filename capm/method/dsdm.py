@@ -1,14 +1,17 @@
 """DSDM: Diversified Semantic Distribution Matching for Dataset Distillation."""
 
 import json
-from pathlib import Path
 
 import torch
 from torch import nn
 
 from model.embedder_pool import EmbedderPool
 from registry import register_method
-from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
+from utils.diffaugment import (
+    DiffAugmentParams,
+    diff_augment_official,
+    diff_augment_official_siamese,
+)
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -27,7 +30,15 @@ def _distance(left: torch.Tensor, right: torch.Tensor, metric: str) -> torch.Ten
 
 
 class DSDMDistiller(BaseDistiller):
-    """Pretrained semantic matching with covariance and prototype smoothing."""
+    """Pretrained semantic matching with covariance and prototype smoothing.
+
+    Mirrors the official implementation (Li-Hongcheng/DSDM, ACM MM 2024):
+    per iteration one pretrained view is sampled, each class takes its own
+    optimizer step on prototype + covariance (+ historical prototype) matching,
+    stored pixels are clamped to the valid range every iteration, and the
+    per-class history prototypes are refreshed after the class loop from the
+    updated images under a fresh decode+augment pass.
+    """
 
     def __init__(self, args, dst_train, dst_test, device):
         super().__init__(args, dst_train, dst_test, device)
@@ -40,7 +51,15 @@ class DSDMDistiller(BaseDistiller):
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
         self.use_dsa = bool(self.cfg.get("dsa", True))
         self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
-        self.official_aug_params = DiffAugmentParams()
+        # Condensation-time augmentation follows the official ``aug_type``
+        # (color_crop_cutout) with every family applied (aug_mode "M");
+        # ``dsa_strategy`` only drives the evaluation harness (official eval
+        # drops cutout when mixup='cut').
+        self.distill_dsa_strategy = str(self.cfg.get(
+            "distill_dsa_strategy",
+            str(self.cfg["dsa_strategy"]),
+        ))
+        self.distill_aug_params = DiffAugmentParams(aug_mode="M")
         pool_cfg = self.cfg["pool"]
         self.pool = EmbedderPool(
             archs=pool_cfg["archs"],
@@ -60,10 +79,20 @@ class DSDMDistiller(BaseDistiller):
             self.generator,
         )
         self.augment = SiameseDiffAugment(
-            str(self.cfg["dsa_strategy"]),
+            self.distill_dsa_strategy,
             int(self.cfg["dsa_pad"]),
             self.generator,
         )
+        # Official DSDM works in [0, 1] pixel space and clamps the stored
+        # images to [0, 1] at every iteration; images here live in normalized
+        # space, so clamp to the mapped valid range instead.
+        self.image_min = None
+        self.image_max = None
+        if "mean" in info and "std" in info:
+            mean = torch.as_tensor(info["mean"], dtype=torch.float32, device=self.device)
+            std = torch.as_tensor(info["std"], dtype=torch.float32, device=self.device)
+            self.image_min = ((0.0 - mean) / std).view(1, -1, 1, 1)
+            self.image_max = ((1.0 - mean) / std).view(1, -1, 1, 1)
 
     def _augment_pair(
         self,
@@ -76,9 +105,9 @@ class DSDMDistiller(BaseDistiller):
             return diff_augment_official_siamese(
                 real_images,
                 synthetic_images,
-                str(self.cfg["dsa_strategy"]),
+                self.distill_dsa_strategy,
                 self.generator,
-                params=self.official_aug_params,
+                params=self.distill_aug_params,
             )
         if self.diffaug_impl != "local":
             raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
@@ -86,6 +115,23 @@ class DSDMDistiller(BaseDistiller):
         return self.augment.apply(real_images, params), self.augment.apply(
             synthetic_images, params
         )
+
+    def _augment_batch(self, images: torch.Tensor) -> torch.Tensor:
+        """Single-batch augmentation for the history-prototype refresh."""
+        if not self.use_dsa:
+            return images
+        if self.diffaug_impl == "official":
+            seed = int(torch.randint(0, 100000, (), generator=self.generator))
+            return diff_augment_official(
+                images,
+                self.distill_dsa_strategy,
+                seed=seed,
+                params=self.distill_aug_params,
+            )
+        if self.diffaug_impl != "local":
+            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
+        params = self.augment.sample(*self.im_size)
+        return self.augment.apply(images, params)
 
     def _sample_synthetic(
         self,
@@ -106,7 +152,7 @@ class DSDMDistiller(BaseDistiller):
         real_images: torch.Tensor,
         synthetic_images: torch.Tensor,
         history_prototype: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         real_features = EmbedderPool.forward_embed(net, real_images).detach()
         synthetic_features = EmbedderPool.forward_embed(net, synthetic_images)
         real_prototype = real_features.mean(dim=0)
@@ -135,7 +181,7 @@ class DSDMDistiller(BaseDistiller):
                 )
                 / synthetic_prototype.numel()
             )
-        return prototype_loss + semantic_loss + smooth_loss, synthetic_prototype.detach()
+        return prototype_loss + semantic_loss + smooth_loss
 
     def _expanded_artifact(
         self,
@@ -185,7 +231,6 @@ class DSDMDistiller(BaseDistiller):
                 generator=self.generator,
             )
             losses = []
-            current_prototypes = []
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images, _ = self._sample_synthetic(images, labels, class_idx)
@@ -198,20 +243,38 @@ class DSDMDistiller(BaseDistiller):
                     if iteration > int(self.cfg["smooth_start_iteration"])
                     else None
                 )
-                loss, prototype = self._loss(net, real_images, synthetic_images, prior)
+                loss = self._loss(net, real_images, synthetic_images, prior)
                 loss.backward()
                 optimizer.step()
                 losses.append(float(loss.detach()))
-                current_prototypes.append(prototype)
 
-            for class_idx, prototype in enumerate(current_prototypes):
-                prior = history_prototypes[class_idx]
-                history_prototypes[class_idx] = (
-                    prototype
-                    if prior is None
-                    else (1.0 - float(self.cfg["smooth_factor"])) * prototype
-                    + float(self.cfg["smooth_factor"]) * prior
-                )
+            # Official DSDM refreshes the per-class history prototypes after
+            # the class loop: the updated images are re-decoded and freshly
+            # augmented under no_grad, then folded into the EMA (the EMA warms
+            # up from iteration 1; the smooth loss activates after
+            # smooth_start_iteration).
+            with torch.no_grad():
+                for class_idx in range(self.num_classes):
+                    prototype_images, _ = self._sample_synthetic(images, labels, class_idx)
+                    prototype_images = self._augment_batch(prototype_images)
+                    prototype = EmbedderPool.forward_embed(
+                        net, prototype_images).mean(dim=0)
+                    prior = history_prototypes[class_idx]
+                    history_prototypes[class_idx] = (
+                        prototype
+                        if prior is None
+                        else (1.0 - float(self.cfg["smooth_factor"])) * prototype
+                        + float(self.cfg["smooth_factor"]) * prior
+                    )
+
+            if self.image_min is not None and self.image_max is not None:
+                with torch.no_grad():
+                    images.copy_(
+                        torch.maximum(
+                            torch.minimum(images, self.image_max),
+                            self.image_min,
+                        )
+                    )
 
             record = {
                 "iter": iteration,

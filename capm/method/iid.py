@@ -16,11 +16,21 @@ from .idm import IDMDistiller
 
 @contextmanager
 def _record_last_feature_map(net: nn.Module) -> Iterator[list[torch.Tensor]]:
-    convolutions = [module for module in net.modules() if isinstance(module, nn.Conv2d)]
-    if not convolutions:
-        raise ValueError("IID requires a convolutional embedding network")
+    """Capture the final pooled feature map of the matching network.
+
+    Official IID takes the output of the full feature extractor (after the
+    last pooling layer) via ``embed_channel_avg`` and reshapes it to
+    (B, C, H*W) local descriptors; hooking the last Conv2d instead would use
+    pre-norm / pre-activation / pre-pool features.
+    """
+    target = getattr(net, "features", None)
+    if target is None:
+        convolutions = [module for module in net.modules() if isinstance(module, nn.Conv2d)]
+        if not convolutions:
+            raise ValueError("IID requires a convolutional embedding network")
+        target = convolutions[-1]
     outputs = []
-    hook = convolutions[-1].register_forward_hook(
+    hook = target.register_forward_hook(
         lambda _module, _inputs, output: outputs.append(output)
     )
     try:
@@ -48,6 +58,21 @@ def _local_covariance(features: torch.Tensor) -> torch.Tensor:
     return torch.matmul(centered, centered.transpose(1, 2)).mean(dim=0)
 
 
+def _partition_expand(images: torch.Tensor) -> torch.Tensor:
+    """Official ``--aug`` expansion: split into quadrants, upsample each 2x."""
+    half = images.shape[2] // 2
+    quadrants = (
+        images[:, :, :half, :half],
+        images[:, :, half:, :half],
+        images[:, :, :half, half:],
+        images[:, :, half:, half:],
+    )
+    return torch.cat(
+        [F.interpolate(quadrant, scale_factor=2, mode="bilinear") for quadrant in quadrants],
+        dim=0,
+    )
+
+
 class IIDDistiller(IDMDistiller):
     """IDM distribution matching augmented with IID relation objectives."""
 
@@ -64,6 +89,9 @@ class IIDDistiller(IDMDistiller):
             self.im_size,
             device,
         )
+        self.partition_augment = bool(self.cfg.get("partition_augment", False))
+        self.syn_ce = bool(self.cfg.get("syn_ce", False))
+        self.ce_weight = float(self.cfg.get("ce_weight", 0.5))
 
     def _iid_loss(
         self,
@@ -71,6 +99,7 @@ class IIDDistiller(IDMDistiller):
         auxiliary_net: nn.Module,
         real_images: torch.Tensor,
         synthetic_images: torch.Tensor,
+        synthetic_labels: torch.Tensor | None = None,
     ) -> torch.Tensor:
         total = synthetic_images.new_zeros(())
         for net in nets:
@@ -86,10 +115,22 @@ class IIDDistiller(IDMDistiller):
                 _local_covariance(real_local.detach()) - _local_covariance(synthetic_local)
             ).pow(2).sum()
             total = total + mean_loss + float(self.cfg["inter_feature_weight"]) * covariance_loss
+            # Official --syn_ce: synthetic-batch cross-entropy under the matching
+            # network, weighted by that network's cumulative real-data training
+            # accuracy (percent; zero until the network's first update).
+            if self.syn_ce and synthetic_labels is not None:
+                correct = getattr(net, "_iid_real_correct", 0)
+                seen = getattr(net, "_iid_real_total", 0)
+                if seen > 0:
+                    logits_syn = net(synthetic_images)
+                    total = total + self.ce_weight * (100.0 * correct / seen) * F.cross_entropy(
+                        logits_syn, synthetic_labels)
 
         auxiliary_embedding = EmbedderPool.forward_embed(auxiliary_net, synthetic_images)
         auxiliary_centered = auxiliary_embedding - auxiliary_embedding.mean(dim=0, keepdim=True)
-        dispersion = auxiliary_centered.pow(2).sum(dim=1).mean()
+        # Official class centralization accumulates the per-sample squared
+        # distance (sum over samples), not the batch mean.
+        dispersion = auxiliary_centered.pow(2).sum()
         return total / len(nets) + float(self.cfg["auxiliary_dispersion_weight"]) * dispersion
 
     def distill(self):
@@ -111,6 +152,13 @@ class IIDDistiller(IDMDistiller):
             for class_idx in range(self.num_classes):
                 real_images = real_by_class[class_idx].to(self.device)
                 synthetic_images = images[labels == class_idx]
+                synthetic_labels = None
+                if self.partition_augment:
+                    # Official --aug: quadruple effective samples before matching.
+                    synthetic_images = _partition_expand(synthetic_images)
+                    synthetic_labels = torch.full(
+                        (synthetic_images.shape[0],), class_idx,
+                        dtype=torch.long, device=self.device)
                 real_images, synthetic_images = self._augment_pair(
                     real_images, synthetic_images)
                 real_images = self._easy_real_subset(
@@ -122,6 +170,7 @@ class IIDDistiller(IDMDistiller):
                     auxiliary_net,
                     real_images,
                     synthetic_images,
+                    synthetic_labels,
                 )
                 loss.backward()
                 image_optimizer.step()
@@ -140,29 +189,59 @@ class IIDDistiller(IDMDistiller):
                     f"loss={record['loss']:.4f}"
                 )
 
+        result_images = images.detach().cpu()
+        result_labels = labels.detach().cpu()
+        if self.partition_augment:
+            # Official IDM-family evaluation trains on the expanded set; the
+            # expansion is deterministic, so materialize it in the artifact.
+            result_images = _partition_expand(result_images)
+            result_labels = result_labels.repeat(4)
         with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
             json.dump(history, file, ensure_ascii=False, indent=1)
         return {
-            "images": images.detach().cpu(),
-            "labels": labels.detach().cpu(),
+            "images": result_images,
+            "labels": result_labels,
             "info": {
                 "final_loss": history[-1]["loss"],
                 "iterations": int(self.dcfg["iterations"]),
+                "partition_augment": self.partition_augment,
             },
         }
 
     def _initial_images(self):
         from .common import init_syn_from_real
 
-        images, labels = init_syn_from_real(
-            self.dst_train,
-            self.num_classes,
-            self.ipc,
-            self.channel,
-            self.im_size,
-            generator=self.generator,
-            init=str(self.cfg.get("init", "real")),
-        )
+        if not self.partition_augment:
+            images, labels = init_syn_from_real(
+                self.dst_train,
+                self.num_classes,
+                self.ipc,
+                self.channel,
+                self.im_size,
+                generator=self.generator,
+                init=str(self.cfg.get("init", "real")),
+            )
+            return nn.Parameter(images.to(self.device)), labels.to(self.device)
+
+        # Official --aug init: each synthetic image is a 2x2 tiling of
+        # independently drawn class images, bilinearly downscaled by 0.5.
+        targets = torch.as_tensor(self.dst_train.targets)
+        labels = torch.arange(self.num_classes).repeat_interleave(self.ipc)
+        height, width = self.im_size
+        half_h, half_w = height // 2, width // 2
+        images = torch.empty(self.num_classes * self.ipc, self.channel, height, width)
+        for class_idx in range(self.num_classes):
+            class_indices = torch.nonzero(targets == class_idx).flatten()
+            if len(class_indices) < self.ipc:
+                raise ValueError(f"类别 {class_idx} 样本不足 {self.ipc}，无法平铺初始化")
+            for h_start, w_start in ((0, 0), (half_h, 0), (0, half_w), (half_h, half_w)):
+                chosen = class_indices[
+                    torch.randperm(len(class_indices), generator=self.generator)[:self.ipc]]
+                source = torch.stack([self.dst_train[int(i)][0] for i in chosen])
+                patch = F.interpolate(
+                    source, size=(half_h, half_w), mode="bilinear", align_corners=False)
+                images[class_idx * self.ipc:(class_idx + 1) * self.ipc,
+                       :, h_start:h_start + half_h, w_start:w_start + half_w] = patch
         return nn.Parameter(images.to(self.device)), labels.to(self.device)
 
     def _image_optimizer(self, images: nn.Parameter) -> torch.optim.Optimizer:
@@ -180,6 +259,35 @@ class IIDDistiller(IDMDistiller):
             networks.append(net)
             optimizers.append(optimizer)
         return networks, optimizers
+
+    def _update_networks(
+        self,
+        nets: List[nn.Module],
+        optimizers: List[torch.optim.Optimizer],
+    ) -> None:
+        """IDM network update plus cumulative real-data accuracy tracking.
+
+        The per-network counters feed the official --syn_ce weight (the
+        matching network's training accuracy in percent).
+        """
+        selected = torch.randperm(len(nets), generator=self.generator)[
+            :min(int(self.cfg["train_networks"]), len(nets))
+        ].tolist()
+        for index in selected:
+            net = nets[index]
+            optimizer = optimizers[index]
+            net.requires_grad_(True).train()
+            for _ in range(int(self.cfg["network_train_steps"])):
+                real_images, labels = self._random_real_batch(
+                    int(self.cfg["network_train_batch"]))
+                optimizer.zero_grad(set_to_none=True)
+                logits = net(real_images)
+                loss = F.cross_entropy(logits, labels)
+                loss.backward()
+                optimizer.step()
+                correct = int(logits.detach().argmax(dim=1).eq(labels).sum())
+                net._iid_real_correct = getattr(net, "_iid_real_correct", 0) + correct
+                net._iid_real_total = getattr(net, "_iid_real_total", 0) + labels.shape[0]
 
     def _real_batches(self):
         from .common import real_batch_per_class

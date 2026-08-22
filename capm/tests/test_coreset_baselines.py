@@ -64,6 +64,26 @@ def test_herding_balance_budget():
     assert len(indices) == BUDGET
 
 
+def test_herding_selects_toward_class_mean():
+    """贪心选择方向回归测试：首个选中点应最接近类均值（DeepCore 源码 argmax 方向相反）。"""
+    method = Herding(_make_dst_train(), _make_args(), fraction=FRACTION, random_seed=0,
+                     epochs=0, specific_model="MLP", balance=True)
+    g = torch.Generator().manual_seed(42)
+    matrix = torch.cat([0.3 * torch.randn(30, 16, generator=g),
+                        5.0 * torch.randn(5, 16, generator=g)], dim=0)
+    budget = 4
+
+    mu = matrix.mean(dim=0)
+    nearest_idx = torch.argmin(torch.cdist(mu.view(1, -1), matrix)).item()
+
+    selected = method.herding(matrix, budget=budget)
+    assert nearest_idx in selected
+    # coreset 均值应逼近类均值，优于等预算的远端离群子集
+    d_coreset = (mu - matrix[selected].mean(dim=0)).norm().item()
+    d_outliers = (mu - matrix[-budget:].mean(dim=0)).norm().item()
+    assert d_coreset < d_outliers
+
+
 def test_kcenter_balance_budget():
     method = kCenterGreedy(_make_dst_train(), _make_args(), fraction=FRACTION, random_seed=0,
                            epochs=0, specific_model="MLP", torchvision_pretrain=False, balance=True)
