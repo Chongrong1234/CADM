@@ -4,19 +4,10 @@ import json
 
 import pytest
 import torch
-from torch.utils.data import TensorDataset
 
+from conftest import make_tiny_dataset
 from method.distribution_matching import DMPoolOracleCentroid
 from utils.capm_targets import precompute_test_centroids
-
-
-def _dataset(seed: int) -> TensorDataset:
-    generator = torch.Generator().manual_seed(seed)
-    images = torch.randn(8, 3, 32, 32, generator=generator)
-    labels = torch.tensor([0] * 4 + [1] * 4)
-    dataset = TensorDataset(images, labels)
-    dataset.targets = labels
-    return dataset
 
 
 def test_dm_pool_oracle_centroid_smoke(tmp_path, monkeypatch):
@@ -96,7 +87,7 @@ def test_dm_pool_oracle_centroid_smoke(tmp_path, monkeypatch):
             "std": [1.0, 1.0, 1.0],
         },
     }
-    method = DMPoolOracleCentroid(cfg, _dataset(1), _dataset(2), device="cpu")
+    method = DMPoolOracleCentroid(cfg, make_tiny_dataset(1), make_tiny_dataset(2), device="cpu")
     method.out_dir = tmp_path
     result = method.distill()
 
@@ -125,7 +116,7 @@ def test_test_centroid_cache_rejects_signature_mismatch(tmp_path):
     with pytest.raises(ValueError, match="test centroid cache does not match"):
         precompute_test_centroids(
             pool=FakePool(),
-            dataset=_dataset(3),
+            dataset=make_tiny_dataset(3),
             targets={"key": "train-key", "views": {}},
             num_classes=2,
             batch_size=2,

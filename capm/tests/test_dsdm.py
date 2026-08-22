@@ -11,9 +11,9 @@ Covers the official-implementation alignment points:
 import json
 
 import torch
-from torch.utils.data import TensorDataset
 
 import method.dsdm as dsdm_module
+from conftest import make_tiny_dataset
 from method.dsdm import DSDM
 from model.nets import get_net
 from utils.config import load_method_config
@@ -40,15 +40,6 @@ class _FakePool:
         with net.embedding_recorder:
             net(images)
             return net.embedding_recorder.embedding
-
-
-def _dataset(seed: int) -> TensorDataset:
-    generator = torch.Generator().manual_seed(seed)
-    images = torch.randn(8, 3, 32, 32, generator=generator)
-    labels = torch.tensor([0] * 4 + [1] * 4)
-    dataset = TensorDataset(images, labels)
-    dataset.targets = labels
-    return dataset
 
 
 def _cfg() -> dict:
@@ -93,7 +84,7 @@ def _cfg() -> dict:
 
 def _make_dsdm(cfg: dict, tmp_path, monkeypatch) -> DSDM:
     monkeypatch.setattr(dsdm_module, "EmbedderPool", _FakePool)
-    method = DSDM(cfg, _dataset(1), _dataset(2), device="cpu")
+    method = DSDM(cfg, make_tiny_dataset(1), make_tiny_dataset(2), device="cpu")
     method.out_dir = tmp_path
     return method
 

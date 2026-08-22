@@ -3,18 +3,9 @@
 import json
 
 import torch
-from torch.utils.data import TensorDataset
 
+from conftest import make_tiny_dataset
 from method.distribution_matching import M3D
-
-
-def _dataset(seed: int) -> TensorDataset:
-    generator = torch.Generator().manual_seed(seed)
-    images = torch.randn(8, 3, 32, 32, generator=generator)
-    labels = torch.tensor([0] * 4 + [1] * 4)
-    dataset = TensorDataset(images, labels)
-    dataset.targets = labels
-    return dataset
 
 
 def _cfg() -> dict:
@@ -43,7 +34,7 @@ def _cfg() -> dict:
 
 
 def test_m3d_smoke_decodes_factor_and_clamps(tmp_path):
-    method = M3D(_cfg(), _dataset(1), _dataset(2), device="cpu")
+    method = M3D(_cfg(), make_tiny_dataset(1), make_tiny_dataset(2), device="cpu")
     method.out_dir = tmp_path
     result = method.distill()
 
@@ -68,7 +59,7 @@ def test_m3d_factor_one_matches_base_artifact_shape(tmp_path):
     cfg = _cfg()
     cfg["factor"] = 1
     cfg["init"] = "real"
-    method = M3D(cfg, _dataset(1), _dataset(2), device="cpu")
+    method = M3D(cfg, make_tiny_dataset(1), make_tiny_dataset(2), device="cpu")
     method.out_dir = tmp_path
     result = method.distill()
 
