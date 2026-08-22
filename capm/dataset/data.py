@@ -1,14 +1,62 @@
 """Real dataset loading."""
 
+import os
 from pathlib import Path
 
 import torch
 from PIL import Image
-from torch.utils.data import Dataset
+from torch.utils.data import DataLoader, Dataset
 from torchvision import datasets as tv_datasets
 from torchvision import transforms
 
 from .paths import normalize_name, resolve_data_path
+
+# 批量提取用的原始数据布局：NHWC（CIFAR）、NCHW（SVHN）、NHW（MNIST）。
+# 带这些元数据的数据集可以跳过逐张 __getitem__（PIL 解码），直接向量化出
+# 与 ToTensor+Normalize 位级一致的 [N,C,H,W] 张量（见 extract_all_images）。
+_BULK_LAYOUTS = ("nhwc", "nchw", "nhw")
+
+
+def _attach_bulk_metadata(dataset, raw, layout: str, mean, std) -> None:
+    """记录数据集的内存原始数组与归一化常数，供 extract_all_images 使用。"""
+    if layout not in _BULK_LAYOUTS:
+        raise ValueError(f"未知 bulk 布局：{layout}")
+    dataset._bulk_raw = raw
+    dataset._bulk_layout = layout
+    dataset._bulk_mean = tuple(float(v) for v in mean)
+    dataset._bulk_std = tuple(float(v) for v in std)
+
+
+def extract_all_images(dataset, batch_size: int = 2048, num_workers: int | None = None) -> torch.Tensor:
+    """按数据集顺序返回全部变换后图像 [N,C,H,W]（float32，与逐张取图位级一致）。
+
+    优先走向量化转换（uint8 → /255 → Normalize，与 ToTensor+Normalize 逐元素
+    运算完全相同）；磁盘数据集（如 TinyImageNet ImageFolder）退化为一次
+    shuffle=False 的批量 DataLoader 扫描，并用独立 generator 避免消耗全局 RNG。
+    """
+    raw = getattr(dataset, "_bulk_raw", None)
+    if raw is not None:
+        images = torch.as_tensor(raw)
+        if dataset._bulk_layout == "nhwc":
+            images = images.permute(0, 3, 1, 2)
+        elif dataset._bulk_layout == "hw":
+            images = images.unsqueeze(1)
+        # .to(float32) 会复制数据，随后的原位运算不会污染 dataset.data。
+        images = images.to(torch.float32).div(255.0)
+        mean = torch.tensor(dataset._bulk_mean, dtype=torch.float32).view(1, -1, 1, 1)
+        std = torch.tensor(dataset._bulk_std, dtype=torch.float32).view(1, -1, 1, 1)
+        return images.sub_(mean).div_(std).contiguous()
+
+    if num_workers is None:
+        num_workers = min(8, os.cpu_count() or 1)
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        generator=torch.Generator().manual_seed(0),
+    )
+    return torch.cat([images for images, _ in loader])
 
 
 class TinyImageNetValidation(Dataset):
@@ -78,6 +126,8 @@ def _load_cifar(dataset_cls, data_path: str, num_classes: int, mean, std):
     dst_test = dataset_cls(data_path, train=False, download=True, transform=transform)
     dst_train.targets = torch.tensor(dst_train.targets, dtype=torch.long)
     dst_test.targets = torch.tensor(dst_test.targets, dtype=torch.long)
+    for dst in (dst_train, dst_test):
+        _attach_bulk_metadata(dst, dst.data, "nhwc", mean, std)
     return channel, im_size, num_classes, dst_train.classes, mean, std, dst_train, dst_test
 
 
@@ -119,6 +169,8 @@ def _load_svhn(data_path: str):
     dst_test.classes = list(class_names)
     dst_train.targets = torch.tensor(dst_train.labels, dtype=torch.long)
     dst_test.targets = torch.tensor(dst_test.labels, dtype=torch.long)
+    for dst in (dst_train, dst_test):
+        _attach_bulk_metadata(dst, dst.data, "nchw", mean, std)
     return channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test
 
 
@@ -135,6 +187,8 @@ def _load_mnist(data_path: str):
     dst_train = tv_datasets.MNIST(data_path, train=True, download=True, transform=transform)
     dst_test = tv_datasets.MNIST(data_path, train=False, download=True, transform=transform)
     class_names = [str(c) for c in range(num_classes)]
+    for dst in (dst_train, dst_test):
+        _attach_bulk_metadata(dst, dst.data, "hw", mean, std)
     return channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test
 
 

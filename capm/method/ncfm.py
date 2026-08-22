@@ -18,7 +18,7 @@ from model.nets import get_net
 from registry import register_method
 
 from .base import BaseDistiller
-from .common import init_syn_from_real
+from .common import class_tensor_cache, init_syn_from_real
 from .idc import MultiFormation
 
 
@@ -155,14 +155,7 @@ class NCFMDistiller(BaseDistiller):
             raise ValueError("NP regularization is not part of strict NCFM reruns")
 
     def _load_class_data(self):
-        targets = torch.as_tensor(self.dst_train.targets)
-        class_data = []
-        for class_idx in range(self.num_classes):
-            indices = torch.nonzero(targets == class_idx).flatten()
-            if indices.numel() == 0:
-                raise ValueError(f"class {class_idx} has no training samples")
-            class_data.append(torch.stack([self.dst_train[int(i)][0] for i in indices]))
-        return class_data
+        return class_tensor_cache(self.dst_train, self.num_classes)
 
     def _real_batches(self):
         batch_size = int(self.dcfg["batch_real_per_class"])

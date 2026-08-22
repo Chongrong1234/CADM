@@ -13,6 +13,7 @@ import method  # noqa: F401  Register all methods.
 from dataset import dataset_info, load_dataset
 from registry import get_method, method_kind
 from utils.config import load_method_config
+from utils.profiling import nvtx_range, print_profiling_banner, profile_run
 from utils.seed import set_seeds
 
 
@@ -25,6 +26,8 @@ def parse_args():
     parser.add_argument("--np", dest="np_config", default=None,
                         help="optional NP regularizer config (config/np_*.yaml)")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--profile", action="store_true",
+                        help="开启 torch.profiler 算子级剖析（等价于 CAPM_PROFILE=1）")
     return parser.parse_args()
 
 
@@ -37,13 +40,18 @@ def main():
         cfg["np"] = load_np_config(args.np_config, cfg)
     set_seeds(int(cfg.get("seed", 0)))
     device = args.device
+    print_profiling_banner()
 
-    info = load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
+    with nvtx_range("run_method.load_dataset"):
+        info = load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
     channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test = info
     cfg["dataset_info"] = dataset_info(cfg["dataset"], channel, im_size, num_classes, class_names, mean, std)
     method_cls = get_method(args.method)
     method = method_cls(cfg, dst_train, dst_test, device)
-    out_dir = method.run()
+    profile_name = f"{args.method}_{cfg['dataset']}_ipc{cfg['ipc']}"
+    with profile_run(profile_name, enabled=args.profile):
+        with nvtx_range(f"{args.method}.run", color="green"):
+            out_dir = method.run()
     print(f"[run_method] {args.method} ({method_kind(args.method)}) -> {out_dir}")
 
 

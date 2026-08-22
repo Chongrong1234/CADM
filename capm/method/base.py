@@ -30,6 +30,8 @@ from typing import Any, Dict
 import numpy as np
 import torch
 
+from utils.profiling import nvtx_range
+
 
 class BaseMethod(ABC):
     """两类方法的公共基类；不应直接注册，注册 BaseDistiller / BaseSelector。"""
@@ -60,7 +62,8 @@ class BaseMethod(ABC):
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
         t0 = time.time()
-        result = self.distill()
+        with nvtx_range(f"{self.method_name}.distill", color="green"):
+            result = self.distill()
         elapsed = time.time() - t0
 
         result = dict(result)

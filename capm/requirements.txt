@@ -4,3 +4,4 @@ pyyaml
 pytest
 matplotlib
 tensorboard>=2.21
+nvtx

@@ -12,7 +12,7 @@ from model.embedder_pool import EmbedderPool
 from registry import register_method
 
 from .base import BaseDistiller
-from .common import init_syn_from_real
+from .common import class_tensor_cache, init_syn_from_real
 
 
 @dataclass(frozen=True)
@@ -125,10 +125,7 @@ class WMDDDistiller(BaseDistiller):
             )
 
     def _class_images(self, class_idx: int) -> torch.Tensor:
-        indices = torch.nonzero(self.targets == class_idx).flatten()
-        if indices.numel() == 0:
-            raise ValueError(f"类别 {class_idx} 在训练集中没有样本")
-        return torch.stack([self.dst_train[int(index)][0] for index in indices])
+        return class_tensor_cache(self.dst_train, self.num_classes)[class_idx]
 
     @staticmethod
     def _accumulate_moments(

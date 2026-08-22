@@ -17,9 +17,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import torch
-from torch.utils.data import DataLoader, TensorDataset
+from torch.utils.data import TensorDataset
 
-from dataset import load_dataset
+from dataset import extract_all_images, load_dataset
 from model.nets import get_net
 from utils.config import load_recipe_config
 from utils.diffaugment import DiffAugmentParams, diff_augment_official
@@ -49,9 +49,9 @@ def main():
 
     # Materialize the normalized real training set once so it matches the
     # synthetic-eval path (a plain TensorDataset plus the same DSA augment_fn).
-    loader = DataLoader(dst_train, batch_size=1024, shuffle=False, num_workers=8)
-    images = torch.cat([batch[0] for batch in loader])
-    labels = torch.cat([batch[1] for batch in loader]).long()
+    # extract_all_images 与逐张 DataLoader 扫描位级一致，但跳过 PIL 逐张解码。
+    images = extract_all_images(dst_train)
+    labels = torch.as_tensor(dst_train.targets).long()
     train_set = TensorDataset(images, labels)
     print(f"[real-upper] materialized train set: images={tuple(images.shape)}")
 

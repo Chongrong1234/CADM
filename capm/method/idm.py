@@ -13,7 +13,7 @@ from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
-from .common import init_syn_from_real, real_batch_per_class
+from .common import full_train_tensor, init_syn_from_real, real_batch_per_class
 from .gradient_matching import SiameseDiffAugment
 
 
@@ -79,9 +79,10 @@ class IDMDistiller(BaseDistiller):
         if count <= 0:
             raise ValueError("IDM network_train_batch 必须为正数")
         indices = torch.randperm(len(self.dst_train), generator=self.generator)[:count]
-        images = torch.stack([self.dst_train[int(index)][0] for index in indices])
+        full = full_train_tensor(self.dst_train, device=self.device)
+        images = full.index_select(0, indices.to(self.device))
         labels = self.targets[indices].long()
-        return images.to(self.device), labels.to(self.device)
+        return images, labels.to(self.device)
 
     def _easy_real_subset(
         self,

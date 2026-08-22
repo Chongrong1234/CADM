@@ -11,10 +11,7 @@ from torch.utils.data import DataLoader, TensorDataset
 
 from model.nets import get_net
 from utils.diffaugment import DiffAugmentParams, diff_augment_official
-
-
-def _accuracy(logits: torch.Tensor, labels: torch.Tensor) -> int:
-    return int(logits.argmax(dim=1).eq(labels).sum())
+from utils.profiling import nvtx_range
 
 
 def _train_epoch(
@@ -30,33 +27,42 @@ def _train_epoch(
     scheduler_step_per_batch: bool = True,
 ) -> Dict[str, float]:
     net.train()
-    loss_sum = 0.0
-    correct_sum = 0
+    # 在 device 侧累计（loss 用 float64、正确数用 int64，逐 batch 顺序与旧 CPU
+    # 累计相同，数值逐位一致），把每步两次 GPU→CPU 同步降为仅打印/收尾时同步。
+    loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+    correct_sum = torch.zeros((), dtype=torch.int64, device=device)
     sample_sum = 0
     for step, (images, labels) in enumerate(loader):
-        images = images.to(device)
-        labels = labels.to(device)
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
         if augment_fn is not None:
-            images = augment_fn(images)
+            with nvtx_range("train.augment"):
+                images = augment_fn(images)
         optimizer.zero_grad(set_to_none=True)
-        logits = net(images)
-        loss = criterion(logits, labels)
-        loss.backward()
-        optimizer.step()
+        with nvtx_range("train.forward"):
+            logits = net(images)
+            loss = criterion(logits, labels)
+        with nvtx_range("train.backward"):
+            loss.backward()
+        with nvtx_range("train.optimizer_step"):
+            optimizer.step()
         if scheduler is not None and scheduler_step_per_batch:
             scheduler.step()
 
         batch_size = labels.shape[0]
-        loss_sum += float(loss.detach()) * batch_size
-        correct_sum += _accuracy(logits.detach(), labels)
+        loss_sum += loss.detach().to(torch.float64) * batch_size
+        correct_sum += logits.detach().argmax(dim=1).eq(labels).sum()
         sample_sum += batch_size
         if print_freq > 0 and step % print_freq == 0:
             print(
                 f"[train] epoch={epoch} step={step}/{len(loader)} "
                 f"loss={loss.detach().item():.4f} "
-                f"top1={100.0 * correct_sum / sample_sum:.2f}"
+                f"top1={100.0 * float(correct_sum) / sample_sum:.2f}"
             )
-    return {"loss": loss_sum / sample_sum, "top1": 100.0 * correct_sum / sample_sum}
+    return {
+        "loss": float(loss_sum) / sample_sum,
+        "top1": 100.0 * float(correct_sum) / sample_sum,
+    }
 
 
 @torch.no_grad()
@@ -69,24 +75,28 @@ def _test_epoch(
     print_freq: int,
 ) -> Dict[str, float]:
     net.eval()
-    loss_sum = 0.0
-    correct_sum = 0
+    loss_sum = torch.zeros((), dtype=torch.float64, device=device)
+    correct_sum = torch.zeros((), dtype=torch.int64, device=device)
     sample_sum = 0
     for step, (images, labels) in enumerate(loader):
-        images = images.to(device)
-        labels = labels.to(device)
-        logits = net(images)
-        loss = criterion(logits, labels)
+        images = images.to(device, non_blocking=True)
+        labels = labels.to(device, non_blocking=True)
+        with nvtx_range("eval.forward"):
+            logits = net(images)
+            loss = criterion(logits, labels)
         batch_size = labels.shape[0]
-        loss_sum += float(loss) * batch_size
-        correct_sum += _accuracy(logits, labels)
+        loss_sum += loss.to(torch.float64) * batch_size
+        correct_sum += logits.argmax(dim=1).eq(labels).sum()
         sample_sum += batch_size
         if print_freq > 0 and step % print_freq == 0:
             print(
                 f"[eval] epoch={epoch} step={step}/{len(loader)} "
-                f"top1={100.0 * correct_sum / sample_sum:.2f}"
+                f"top1={100.0 * float(correct_sum) / sample_sum:.2f}"
             )
-    return {"loss": loss_sum / sample_sum, "top1": 100.0 * correct_sum / sample_sum}
+    return {
+        "loss": float(loss_sum) / sample_sum,
+        "top1": 100.0 * float(correct_sum) / sample_sum,
+    }
 
 
 def train_net(
@@ -116,17 +126,24 @@ def train_net(
 ) -> float:
     """Train one network and write each requested epoch checkpoint."""
 
+    pin_memory = torch.device(device).type == "cuda"
+    # 合成集是内存 TensorDataset，worker 进程只有 IPC 开销；真实数据集保持
+    # 配置的 workers 做并行解码。两者每个 epoch 消耗的全局 RNG 次数相同
+    # （_BaseDataLoaderIter 恒抽一次 base_seed），shuffle 顺序不受影响。
+    train_workers = 0 if isinstance(train_set, TensorDataset) else num_workers
     loader_tr = DataLoader(
         train_set,
         batch_size=batch_size,
         shuffle=True,
-        num_workers=num_workers,
+        num_workers=train_workers,
+        pin_memory=pin_memory,
     )
     loader_te = DataLoader(
         test_set,
         batch_size=batch_size,
         shuffle=False,
         num_workers=num_workers,
+        pin_memory=pin_memory,
     )
     net.to(device)
     criterion = nn.CrossEntropyLoss().to(device)
@@ -191,18 +208,19 @@ def train_net(
             or should_test
         )
         epoch_print_freq = print_freq if log_epoch else 0
-        train_stats = _train_epoch(
-            net,
-            loader_tr,
-            criterion,
-            optimizer,
-            scheduler,
-            device,
-            epoch,
-            epoch_print_freq,
-            augment_fn=augment_fn,
-            scheduler_step_per_batch=scheduler_step_per_batch,
-        )
+        with nvtx_range("train.epoch"):
+            train_stats = _train_epoch(
+                net,
+                loader_tr,
+                criterion,
+                optimizer,
+                scheduler,
+                device,
+                epoch,
+                epoch_print_freq,
+                augment_fn=augment_fn,
+                scheduler_step_per_batch=scheduler_step_per_batch,
+            )
         if scheduler_type == "step_half" and epoch == epochs // 2 + 1:
             for group in optimizer.param_groups:
                 group["lr"] *= 0.1
@@ -297,27 +315,28 @@ def evaluate_syn(
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(run_seed)
             net = get_net(arch, channel, num_classes, im_size)
-            repeat_accs.append(train_net(
-                net,
-                train_set,
-                test_set,
-                epochs=epochs,
-                batch_size=batch_size,
-                lr=lr,
-                momentum=momentum,
-                weight_decay=weight_decay,
-                nesterov=nesterov,
-                min_lr=min_lr,
-                device=device,
-                print_freq=print_freq,
-                num_workers=num_workers,
-                augment_fn=augment_fn,
-                scheduler_type=scheduler_type,
-                test_interval=int(test_interval or epochs),
-                optimizer_type=optimizer_type,
-                adamw_lr=adamw_lr,
-                select_best=select_best,
-            ))
+            with nvtx_range(f"evaluate.train.{arch}"):
+                repeat_accs.append(train_net(
+                    net,
+                    train_set,
+                    test_set,
+                    epochs=epochs,
+                    batch_size=batch_size,
+                    lr=lr,
+                    momentum=momentum,
+                    weight_decay=weight_decay,
+                    nesterov=nesterov,
+                    min_lr=min_lr,
+                    device=device,
+                    print_freq=print_freq,
+                    num_workers=num_workers,
+                    augment_fn=augment_fn,
+                    scheduler_type=scheduler_type,
+                    test_interval=int(test_interval or epochs),
+                    optimizer_type=optimizer_type,
+                    adamw_lr=adamw_lr,
+                    select_best=select_best,
+                ))
         repeat_details[arch] = repeat_accs
         accuracies[arch] = statistics.fmean(repeat_accs)
         std = statistics.pstdev(repeat_accs) if len(repeat_accs) > 1 else 0.0

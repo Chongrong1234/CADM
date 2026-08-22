@@ -21,6 +21,7 @@ from model.nets import get_net
 from utils.config import load_recipe_config
 from utils.capm_targets import precompute_targets
 from utils.evaluate import train_net
+from utils.profiling import nvtx_range, print_profiling_banner, profile_run
 from utils.seed import set_seeds
 from dataset import load_dataset
 
@@ -57,6 +58,9 @@ def parse_args():
     p.add_argument("--ddp-backend", default=None,
                    help="DDP backend，默认 CUDA 用 nccl，CPU 用 gloo")
     p.add_argument("--local-rank", "--local_rank", type=int, default=None)
+    p.add_argument("--profile", action="store_true",
+                   help="开启 torch.profiler 算子级剖析（等价于 CAPM_PROFILE=1），"
+                        "trace 写入蒸馏目录的 profiling/ 子目录")
     return p.parse_args()
 
 
@@ -442,24 +446,28 @@ def main():
             )
             if args.amp and device.type != "cuda":
                 print("[capm] --amp 仅在 CUDA 上生效，当前保持 fp32")
-        channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test = \
-            load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
+            print_profiling_banner()
+        with nvtx_range("capm.load_dataset"):
+            channel, im_size, num_classes, class_names, mean, std, dst_train, dst_test = \
+                load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
         cache_extra = {"normalization": cfg.get("normalization", "default")}
 
         if _init_strategy(cfg) == "medoid":
-            ensure_initialization_checkpoint(
-                cfg=cfg,
-                train_set=dst_train,
-                test_set=dst_test,
-                channel=channel,
-                num_classes=num_classes,
-                im_size=im_size,
-                device=device,
-                distributed=distributed,
-                rank=rank,
-            )
+            with nvtx_range("capm.ensure_init_checkpoint"):
+                ensure_initialization_checkpoint(
+                    cfg=cfg,
+                    train_set=dst_train,
+                    test_set=dst_test,
+                    channel=channel,
+                    num_classes=num_classes,
+                    im_size=im_size,
+                    device=device,
+                    distributed=distributed,
+                    rank=rank,
+                )
 
-        pool = build_embedder_pool(cfg, channel, num_classes, im_size, str(device))
+        with nvtx_range("capm.build_embedder_pool"):
+            pool = build_embedder_pool(cfg, channel, num_classes, im_size, str(device))
 
         precompute_cfg = cfg["precompute"]
         target_cache_path = _format_cache_path(
@@ -470,57 +478,66 @@ def main():
         # Targets are tied to the frozen pool and reused only when its cache key
         # matches. Parallel CAPM jobs can share a seed, so guard cache creation.
         with _file_lock(target_cache_path):
-            targets = precompute_targets_rank0_first(
-                distributed=distributed,
-                rank=rank,
-                pool=pool,
-                dataset=dst_train,
-                num_classes=num_classes,
-                ipc=int(cfg["ipc"]),
-                batch_size=int(precompute_cfg["batch_size"]),
-                kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
-                seed=int(cfg["seed"]),
-                cache_path=target_cache_path,
-                dataset_name=cfg["dataset"],
-                cache_extra=cache_extra,
-                cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
-                hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
-                hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
-            )
+            with nvtx_range("capm.precompute_targets"):
+                targets = precompute_targets_rank0_first(
+                    distributed=distributed,
+                    rank=rank,
+                    pool=pool,
+                    dataset=dst_train,
+                    num_classes=num_classes,
+                    ipc=int(cfg["ipc"]),
+                    batch_size=int(precompute_cfg["batch_size"]),
+                    kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
+                    seed=int(cfg["seed"]),
+                    cache_path=target_cache_path,
+                    dataset_name=cfg["dataset"],
+                    cache_extra=cache_extra,
+                    cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
+                    hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
+                    hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
+                )
         init_medoid_indices = None
         if _init_strategy(cfg) == "medoid":
-            init_medoid_indices = initialization_medoids(
-                cfg=cfg,
-                pool=pool,
-                dataset=dst_train,
-                channel=channel,
-                num_classes=num_classes,
-                im_size=im_size,
-                device=device,
+            with nvtx_range("capm.initialization_medoids"):
+                init_medoid_indices = initialization_medoids(
+                    cfg=cfg,
+                    pool=pool,
+                    dataset=dst_train,
+                    channel=channel,
+                    num_classes=num_classes,
+                    im_size=im_size,
+                    device=device,
+                    distributed=distributed,
+                    rank=rank,
+                    cache_extra=cache_extra,
+                )
+        with nvtx_range("capm.build_distiller"):
+            distiller = CAPMDistiller(
+                cfg,
+                pool,
+                targets,
+                dst_train,
+                channel,
+                num_classes,
+                im_size,
+                str(device),
+                amp=args.amp,
                 distributed=distributed,
                 rank=rank,
-                cache_extra=cache_extra,
+                world_size=world_size,
+                initialization_medoid_indices=init_medoid_indices,
+                image_mean=mean,
+                image_std=std,
             )
-        distiller = CAPMDistiller(
-            cfg,
-            pool,
-            targets,
-            dst_train,
-            channel,
-            num_classes,
-            im_size,
-            str(device),
-            amp=args.amp,
-            distributed=distributed,
-            rank=rank,
-            world_size=world_size,
-            initialization_medoid_indices=init_medoid_indices,
-            image_mean=mean,
-            image_std=std,
-        )
         run_name = args.run_name or f"{cfg['dataset']}_ipc{cfg['ipc']}"
         save_dir = os.path.join(cfg["paths"]["checkpoint_dir"], "distill", run_name)
-        distiller.run(save_dir)
+        with profile_run(
+            "capm_distill",
+            enabled=args.profile,
+            out_dir=os.path.join(save_dir, "profiling"),
+        ):
+            with nvtx_range("capm.distiller_run", color="green"):
+                distiller.run(save_dir)
     finally:
         if distributed and dist.is_initialized():
             dist.destroy_process_group()

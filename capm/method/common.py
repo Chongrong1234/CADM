@@ -13,6 +13,7 @@ from model.nets import get_net
 forward_embed = EmbedderPool.forward_embed
 
 _REAL_CLASS_TENSOR_CACHE: Dict[tuple[int, str, int], list[torch.Tensor]] = {}
+_FULL_TENSOR_CACHE: Dict[tuple[int, str], torch.Tensor] = {}
 
 
 def fresh_net(name: str, channel: int, num_classes: int, im_size, device: str) -> nn.Module:
@@ -23,20 +24,42 @@ def fresh_net(name: str, channel: int, num_classes: int, im_size, device: str) -
     return net.to(device)
 
 
-def _class_tensor_cache(dst_train, num_classes: int, device=None) -> list[torch.Tensor]:
+def full_train_tensor(dst_train, device=None) -> torch.Tensor:
+    """缓存整个变换后训练集 [N,C,H,W]（数据集顺序），避免逐张 __getitem__。
+
+    张量值与 ``torch.stack([dst_train[i][0] for i in range(N)])`` 位级一致
+    （见 dataset.extract_all_images）。按 (数据集, 设备) 缓存，进程内共享。
+    """
+    cache_device = str(torch.device(device)) if device is not None else "cpu"
+    key = (id(dst_train), cache_device)
+    cached = _FULL_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from dataset import extract_all_images
+
+    images = extract_all_images(dst_train)
+    if device is not None:
+        images = images.to(device, non_blocking=True)
+    _FULL_TENSOR_CACHE[key] = images
+    return images
+
+
+def class_tensor_cache(dst_train, num_classes: int, device=None) -> list[torch.Tensor]:
     cache_device = str(torch.device(device)) if device is not None else "cpu"
     key = (id(dst_train), cache_device, num_classes)
     cached = _REAL_CLASS_TENSOR_CACHE.get(key)
     if cached is not None:
         return cached
 
+    full = full_train_tensor(dst_train)
     targets = torch.as_tensor(dst_train.targets)
     class_tensors: list[torch.Tensor] = []
     for c in range(num_classes):
         idx = torch.nonzero(targets == c).flatten()
         if len(idx) == 0:
             raise ValueError(f"类别 {c} 在训练集中没有样本")
-        images = torch.stack([dst_train[int(i)][0] for i in idx])
+        images = full.index_select(0, idx)
         if device is not None:
             images = images.to(device, non_blocking=True)
         class_tensors.append(images)
@@ -54,7 +77,7 @@ def real_batch_per_class(
 ) -> Dict[int, torch.Tensor]:
     """每类采样 batch_size 张真实图（不足有放回），返回 {c: images[bs,C,H,W]}。"""
     if use_cache:
-        class_tensors = _class_tensor_cache(dst_train, num_classes, device=device)
+        class_tensors = class_tensor_cache(dst_train, num_classes, device=device)
         out: Dict[int, torch.Tensor] = {}
         for c, images in enumerate(class_tensors):
             pick = torch.randint(images.shape[0], (batch_size,), generator=generator)

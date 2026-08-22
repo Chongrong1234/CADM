@@ -14,7 +14,7 @@ from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
-from .common import init_syn_from_real, real_batch_per_class
+from .common import class_tensor_cache, full_train_tensor, init_syn_from_real, real_batch_per_class
 from .gradient_matching import SiameseDiffAugment
 
 
@@ -377,7 +377,7 @@ class DREAMDistiller(IDCDistiller):
     def _class_features(self, net: nn.Module, class_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         targets = torch.as_tensor(self.dst_train.targets)
         indices = torch.nonzero(targets == class_idx).flatten()
-        images = torch.stack([self.dst_train[int(index)][0] for index in indices])
+        images = class_tensor_cache(self.dst_train, self.num_classes)[class_idx]
         loader = DataLoader(
             images,
             batch_size=int(self.cfg["representative_feature_batch"]),
@@ -424,11 +424,9 @@ class DREAMDistiller(IDCDistiller):
                 for class_idx in range(self.num_classes)
             }
             self._representative_refreshes += 1
+        full = full_train_tensor(self.dst_train)
         self._real_by_class = {
-            class_idx: torch.stack([
-                self.dst_train[int(index)][0]
-                for index in self._representative_indices[class_idx]
-            ])
+            class_idx: full.index_select(0, self._representative_indices[class_idx])
             for class_idx in range(self.num_classes)
         }
 

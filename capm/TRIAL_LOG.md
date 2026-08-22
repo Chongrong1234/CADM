@@ -150,6 +150,16 @@ Baseline protocol note:
 
 Gradient-matching family (dc/dsa/dcc/dsac) and dm land close to official; several distribution/feature-matching methods underperform their papers under our unified protocol (notably m3d, iid, idm, cafe); herding falls below random — worth a config review before citing.
 
+(2026-08-22) Fixed-official-implementation reruns, `results_v2` + `baselines_fixed_3seed` logs, script `scripts/run_baselines_fixed_queue.sh`. Completed so far:
+
+| Method | Seed 42 | Seed 43 | Seed 44 | Mean | Sample Std | Old (suspect) | Official |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `herding` | 30.60 | 29.47 | 30.44 | 30.17 | 0.61 | 11.80±2.46 | 31.6±0.7 |
+| `iid` | 59.19 | 59.49 | 59.43 | 59.37 | 0.16 | 48.26±1.26 | 59.9±0.1 |
+| `m3d` | 56.57 | 55.54 | 55.52 | 55.88 | 0.60 | 41.37±0.28 | 63.5±0.2 |
+
+Readout: the fixed herding/iid implementations now match their official numbers; m3d improved +14.5 but remains ~7.6 below paper. Still running: `cafe` (lane A seed42→43, lane B seed44), `idm` (same lane split), then `cafe_dsa` on GPU1 and `dsdm` (fixed_q_gpu0b, waits for fixed_q_gpu0).
+
 Reference (fixed 10 prototypes/class, recursive-bisect HDBSCAN, random): λ5 = 44.10±1.01, λ1 = 50.51±0.48, λ02 = 50.30±0.37.
 Readout: natural cluster counts track the fixed-10 variant closely at the meaningful settings (λ1: -0.39; λ02: -0.19; λ5: -0.68 in the collapsed regime). Letting HDBSCAN pick the cluster count (mostly 1-3 per class per view) does not beat forcing exactly IPC prototypes.
 Logs: `/root/autodl-tmp/CADM_logs/hdbnat_3seed/`; sheet: maintable rows 43-46.

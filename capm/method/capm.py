@@ -19,6 +19,7 @@ from loss.capm import (
 from model.embedder_pool import EmbedderPool, ViewKey
 from model.nets import get_net
 from utils.diffaugment import DiffAugmentParams, diff_augment_official
+from utils.profiling import nvtx_range
 from utils.tensorboard_logging import add_history_record, create_summary_writer
 
 from .common import init_syn_from_real, real_batch_per_class
@@ -479,19 +480,22 @@ class CAPMDistiller:
         )
         try:
             for iteration in range(1, self.iterations + 1):
-                dm_net = self._new_dm_network()
-                real_by_class = real_batch_per_class(
-                    self.dataset,
-                    self.num_classes,
-                    self.batch_real_per_class,
-                    generator=self.dm_generator,
-                    device=self.device,
-                )
-                sampled_views = self.pool.sample_views(
-                    self.num_classes,
-                    self.view_generator,
-                    weights=self.view_sampling_weights,
-                )
+                with nvtx_range("capm.dm_net_init"):
+                    dm_net = self._new_dm_network()
+                with nvtx_range("capm.real_batch"):
+                    real_by_class = real_batch_per_class(
+                        self.dataset,
+                        self.num_classes,
+                        self.batch_real_per_class,
+                        generator=self.dm_generator,
+                        device=self.device,
+                    )
+                with nvtx_range("capm.sample_views"):
+                    sampled_views = self.pool.sample_views(
+                        self.num_classes,
+                        self.view_generator,
+                        weights=self.view_sampling_weights,
+                    )
                 augment_seeds = [None] * self.num_classes
                 if self.use_dsa and self.diffaug_impl == "official":
                     augment_seeds = [
@@ -507,33 +511,38 @@ class CAPMDistiller:
                 for class_idx, view in enumerate(sampled_views):
                     if not self._owns_class(class_idx):
                         continue
-                    dm_loss = self._dm_class_loss(
-                        dm_net,
-                        class_idx,
-                        real_by_class[class_idx],
-                        augment_seeds[class_idx],
-                    )
-                    np_loss = self._centroid_class_loss(
-                        view,
-                        class_idx,
-                        augment_seed=augment_seeds[class_idx],
-                    )
+                    with nvtx_range("capm.dm_loss"):
+                        dm_loss = self._dm_class_loss(
+                            dm_net,
+                            class_idx,
+                            real_by_class[class_idx],
+                            augment_seeds[class_idx],
+                        )
+                    with nvtx_range("capm.np_loss"):
+                        np_loss = self._centroid_class_loss(
+                            view,
+                            class_idx,
+                            augment_seed=augment_seeds[class_idx],
+                        )
                     balanced_np_loss = self._balanced_np_loss(np_loss)
-                    self._backward(
-                        (dm_loss + self.lambda_np * balanced_np_loss) / normalizer
-                    )
+                    with nvtx_range("capm.backward"):
+                        self._backward(
+                            (dm_loss + self.lambda_np * balanced_np_loss) / normalizer
+                        )
                     did_backward = True
                     dm_total += float(dm_loss.detach())
                     np_raw_total += float(np_loss.detach())
                     np_balanced_total += float(balanced_np_loss.detach())
                 if not did_backward:
                     self._backward(self.S.sum() * 0.0)
-                dm_total, np_raw_total, np_balanced_total = self._sync_distributed_step(
-                    dm_total,
-                    np_raw_total,
-                    np_balanced_total,
-                )
-                self._optimizer_step()
+                with nvtx_range("capm.sync"):
+                    dm_total, np_raw_total, np_balanced_total = self._sync_distributed_step(
+                        dm_total,
+                        np_raw_total,
+                        np_balanced_total,
+                    )
+                with nvtx_range("capm.optimizer_step"):
+                    self._optimizer_step()
                 self._update_np_ema(dm_total, np_raw_total)
 
                 record = {

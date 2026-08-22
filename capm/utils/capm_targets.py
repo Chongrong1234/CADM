@@ -7,8 +7,8 @@ import fcntl
 from typing import Dict
 
 import torch
-from torch.utils.data import DataLoader
 
+from dataset import extract_all_images
 from model.embedder_pool import EmbedderPool
 
 _NORMALIZATION_EPS = 1e-6
@@ -251,15 +251,20 @@ def _extract_features(
     batch_size: int,
     device: torch.device,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    loader = DataLoader(dataset, batch_size=batch_size, shuffle=False)
+    # 直接切片预取好的全量张量，取代 num_workers=0 的逐张 DataLoader 扫描；
+    # 批次边界与数据顺序完全一致，特征逐位相同。
+    images = extract_all_images(dataset)
     features = []
-    labels = []
     with torch.no_grad():
-        for images, batch_labels in loader:
-            embeddings = EmbedderPool.forward_embed(net, images.to(device)).cpu()
+        for start in range(0, images.shape[0], batch_size):
+            batch = images[start:start + batch_size].to(device, non_blocking=True)
+            embeddings = EmbedderPool.forward_embed(net, batch).cpu()
             features.append(embeddings)
-            labels.append(torch.as_tensor(batch_labels, dtype=torch.long))
-    return torch.cat(features), torch.cat(labels)
+    labels = torch.as_tensor(dataset.targets, dtype=torch.long)
+    # 旧实现里 DataLoader 迭代器会从全局 RNG 抽一次 base_seed；补一次同样的
+    # 抽取，保证改前改后全局随机流完全一致。
+    torch.empty((), dtype=torch.int64).random_()
+    return torch.cat(features), labels
 
 
 def precompute_targets(
