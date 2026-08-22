@@ -9,7 +9,7 @@ seed: 42
 
 ipc: 10
 model: ConvNet3IN
-init: real
+init: cluster
 optimizer: sgd
 image_momentum: 0.5
 dsa: true
@@ -35,6 +35,17 @@ pool:
     mode: uniform
     alpha: 0.0
     floor: 0.0
+
+# Cluster-center init: per-class clusters in the well-trained eval arch's
+# (ConvNet3IN epoch200) embedding space; each synthetic image starts at the
+# medoid of a uniformly sampled (with replacement) cluster center.  With
+# hdbscan_natural each class has only 1-3 centers, so IPC=10 slots are filled
+# by repeated sampling.  Deterministic clustering: one cache for all seeds.
+initialization:
+  target_arch: ConvNet3IN
+  target_checkpoint_epoch: 200
+  ckpt_dir: checkpoints/target_archs_official
+  cache_path: checkpoints/cache/{dataset}_init_{target_arch}_epoch{target_checkpoint_epoch}_hdbscan_natural_v1.pt
 
 distill:
   iterations: 20000

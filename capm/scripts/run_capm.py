@@ -380,7 +380,12 @@ def initialization_medoids(
         hdbscan_min_cluster_size=int(cfg["precompute"].get("hdbscan_min_cluster_size", 25)),
         hdbscan_min_samples=int(cfg["precompute"].get("hdbscan_min_samples", 5)),
     )
-    medoids = init_targets["views"][(0, 0)]["medoid_indices"].clone()
+    medoids = init_targets["views"][(0, 0)]["medoid_indices"]
+    if torch.is_tensor(medoids):
+        medoids = medoids.clone()
+    else:
+        # hdbscan_natural: variable-length per-class medoid lists.
+        medoids = [class_medoids.clone() for class_medoids in medoids]
     del init_targets
     del init_pool
     if device.type == "cuda":
@@ -452,7 +457,7 @@ def main():
                 load_dataset(cfg["dataset"], cfg["data_path"], normalization=cfg.get("normalization"))
         cache_extra = {"normalization": cfg.get("normalization", "default")}
 
-        if _init_strategy(cfg) == "medoid":
+        if _init_strategy(cfg) in ("medoid", "cluster"):
             with nvtx_range("capm.ensure_init_checkpoint"):
                 ensure_initialization_checkpoint(
                     cfg=cfg,
@@ -497,7 +502,7 @@ def main():
                     hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
                 )
         init_medoid_indices = None
-        if _init_strategy(cfg) == "medoid":
+        if _init_strategy(cfg) in ("medoid", "cluster"):
             with nvtx_range("capm.initialization_medoids"):
                 init_medoid_indices = initialization_medoids(
                     cfg=cfg,

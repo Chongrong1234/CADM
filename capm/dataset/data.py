@@ -14,7 +14,7 @@ from .paths import normalize_name, resolve_data_path
 # 批量提取用的原始数据布局：NHWC（CIFAR）、NCHW（SVHN）、NHW（MNIST）。
 # 带这些元数据的数据集可以跳过逐张 __getitem__（PIL 解码），直接向量化出
 # 与 ToTensor+Normalize 位级一致的 [N,C,H,W] 张量（见 extract_all_images）。
-_BULK_LAYOUTS = ("nhwc", "nchw", "nhw")
+_BULK_LAYOUTS = ("nhwc", "nchw", "hw")
 
 
 def _attach_bulk_metadata(dataset, raw, layout: str, mean, std) -> None:

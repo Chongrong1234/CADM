@@ -203,6 +203,84 @@ def test_capm_accepts_external_initialization_medoids(tmp_path):
             assert torch.equal(distiller.S_init[image_idx], dataset[dataset_idx][0])
 
 
+def test_capm_cluster_init_samples_centers_with_replacement(tmp_path):
+    """IPC > #centers: cluster init fills IPC slots by sampling centers with replacement."""
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)  # kmeans, K=2 centers per class
+    cfg = _cfg()
+    cfg["init"] = "cluster"
+    cfg["ipc"] = 4  # IPC=4 > K=2
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    medoids = targets["views"][(0, 0)]["medoid_indices"]
+    for class_idx in range(2):
+        center_images = [dataset[int(i)][0] for i in medoids[class_idx]]
+        for j in range(4):
+            image = distiller.S_init[class_idx * 4 + j]
+            assert any(torch.equal(image, center) for center in center_images)
+
+    again = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    assert torch.equal(again.S_init, distiller.S_init)
+
+
+def test_capm_cluster_init_supports_variable_length_medoids(tmp_path):
+    """hdbscan_natural-style variable cluster counts work with cluster init."""
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = _targets(tmp_path, dataset, pool)
+    cfg = _cfg()
+    cfg["init"] = "cluster"
+    cfg["ipc"] = 3
+    external_medoids = [torch.tensor([0, 3]), torch.tensor([9])]
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+        initialization_medoid_indices=external_medoids,
+    )
+    class0_centers = [dataset[0][0], dataset[3][0]]
+    for j in range(3):
+        assert any(torch.equal(distiller.S_init[j], c) for c in class0_centers)
+        assert torch.equal(distiller.S_init[3 + j], dataset[9][0])
+
+    cfg["init"] = "medoid"
+    with pytest.raises(ValueError, match="fixed number of prototypes"):
+        CAPMDistiller(
+            cfg,
+            pool,
+            targets,
+            dataset,
+            channel=3,
+            num_classes=2,
+            im_size=(32, 32),
+            device="cpu",
+            initialization_medoid_indices=external_medoids,
+        )
+
+
 def test_capm_clamps_images_after_optimizer_step(tmp_path):
     dataset = _dataset()
     pool = _pool(tmp_path)

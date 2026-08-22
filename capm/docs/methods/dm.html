@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dm · CADM/CAPM Roadmap</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--accent:#0969da;--bg:#ffffff;--soft:#f6f8fa;}
+*{box-sizing:border-box;}
+body{font-family:-apple-system,"Segoe UI","Noto Sans SC","PingFang SC",sans-serif;color:var(--fg);
+background:var(--bg);margin:0;line-height:1.65;}
+.wrap{max-width:980px;margin:0 auto;padding:32px 20px 64px;}
+h1{font-size:1.7rem;border-bottom:2px solid var(--line);padding-bottom:.3em;}
+h2{font-size:1.25rem;margin-top:2em;border-bottom:1px solid var(--line);padding-bottom:.2em;}
+h3{font-size:1.05rem;margin-top:1.4em;}
+a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);
+border-radius:6px;font-size:.9em;}
+code{padding:.15em .4em;} pre{padding:12px 14px;overflow-x:auto;border:1px solid var(--line);}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.92rem;}
+th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;}
+th{background:var(--soft);}
+.muted{color:var(--muted);}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:.78rem;background:var(--soft);
+border:1px solid var(--line);color:var(--muted);margin-right:6px;}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;margin:1em 0;}
+.card{border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:var(--bg);}
+.card h3{margin:0 0 4px;font-size:1rem;}
+.card p{margin:4px 0 0;font-size:.86rem;color:var(--muted);}
+.nav{margin:14px 0;font-size:.92rem;}
+.phase{border-left:3px solid var(--accent);padding:4px 14px;margin:14px 0;background:var(--soft);border-radius:0 6px 6px 0;}
+ul{padding-left:1.4em;}
+footer{margin-top:3em;padding-top:1em;border-top:1px solid var(--line);color:var(--muted);font-size:.82rem;}
+</style>
+</head>
+<body>
+<div class="wrap">
+<p class="nav">← <a href="../../roadmap.html">返回 Roadmap 总览</a></p>
+<h1>DM（Distribution Matching）</h1>
+<p><span class="badge">distiller</span><span class="badge">注册名 <code>dm</code></span></p>
+<table>
+<tr><th>实现文件</th><td><code>method/distribution_matching.py</code></td></tr>
+<tr><th>配置</th><td><code>config/methods/dm.yaml</code></td></tr>
+<tr><th>运行</th><td><code>.venv/bin/python scripts/run_method.py --method dm --config config/methods/dm.yaml</code></td></tr>
+</table>
+<h2>方法说明</h2><p>随机冻结编码器特征空间中的类均值分布匹配；本仓库的核心参照基线。</p>
+<h2>结果 / 状态</h2><p>49.26±0.91（3-seed 协议；CAPM 的对比锚点）。</p>
+<h2>同族方法</h2><ul><li><a href="idm.html">IDM（Improved Distribution Matching）</a></li><li><a href="iid.html">IID（Inter-sample &amp; Inter-feature Relations）</a></li><li><a href="m3d.html">M3D（Maximum Mean Discrepancy）</a></li><li><a href="dsdm.html">DSDM（Diversified Semantic Distribution Matching）</a></li><li><a href="dance.html">DANCE（Dual-View Distribution Alignment）</a></li></ul>
+<p class="nav">← <a href="../../roadmap.html">返回 Roadmap 总览</a></p>
+<footer>由 <code>scripts/gen_roadmap_docs.py</code> 生成；数据源：HANDOFF.md / TRIAL_LOG.md（2026-08-22 快照）。</footer>
+</div>
+</body>
+</html>

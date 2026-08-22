@@ -205,12 +205,35 @@ class CAPMDistiller:
             initialization["target_checkpoint_epoch"],
         )
 
+    def _class_medoid_indices(self) -> List[torch.Tensor]:
+        """Per-class medoid index sequences of the initialization view.
+
+        Fixed-count clusterings (kmeans / recursive-bisect hdbscan) store a
+        [num_classes, K] tensor; hdbscan_natural stores a variable-length list
+        with one tensor per class.  Both are normalized to a list of 1-D long
+        tensors of dataset indices.
+        """
+        if self.initialization_medoid_indices is not None:
+            indices = self.initialization_medoid_indices
+        else:
+            indices = self.targets["views"][self._initialization_view()]["medoid_indices"]
+        if torch.is_tensor(indices):
+            return [indices[class_idx] for class_idx in range(indices.shape[0])]
+        if isinstance(indices, (list, tuple)):
+            return [
+                torch.as_tensor(class_indices, dtype=torch.long)
+                for class_indices in indices
+            ]
+        raise ValueError(
+            "initialization medoid indices must be a tensor or a per-class list"
+        )
+
     def _initialize_images(
         self,
         channel: int,
         im_size: Tuple[int, int],
     ) -> torch.Tensor:
-        if self.init_strategy != "medoid":
+        if self.init_strategy not in {"medoid", "cluster"}:
             images, labels = init_syn_from_real(
                 self.dataset,
                 self.num_classes,
@@ -223,20 +246,32 @@ class CAPMDistiller:
             )
             self.labels = labels
             return images
-        if self.initialization_medoid_indices is None:
-            indices = self.targets["views"][self._initialization_view()]["medoid_indices"]
-            if not torch.is_tensor(indices):
-                raise ValueError(
-                    "medoid initialization requires a fixed number of prototypes "
-                    "per class; hdbscan_natural produces variable-length medoid "
-                    "lists, use init=real instead"
-                )
-        else:
-            indices = torch.as_tensor(self.initialization_medoid_indices, dtype=torch.long)
+        medoids = self._class_medoid_indices()
+        if self.init_strategy == "medoid" and len({int(m.numel()) for m in medoids}) != 1:
+            raise ValueError(
+                "medoid initialization requires a fixed number of prototypes "
+                "per class; hdbscan_natural produces variable-length medoid "
+                "lists, use init=real or init=cluster instead"
+            )
         images = torch.empty(self.num_classes * self.ipc, channel, *im_size)
         for class_idx in range(self.num_classes):
+            class_medoids = medoids[class_idx]
+            if class_medoids.numel() == 0:
+                raise ValueError(
+                    f"class {class_idx} has no cluster centers to initialize from"
+                )
+            if self.init_strategy == "cluster":
+                # Cluster-center initialization: sample IPC centers uniformly
+                # WITH replacement.  When IPC > #centers repeats are
+                # inevitable; when IPC < #centers repeats are still allowed.
+                picks = torch.randint(
+                    class_medoids.numel(), (self.ipc,), generator=self.dm_generator
+                )
+                chosen = class_medoids[picks]
+            else:
+                chosen = class_medoids[: self.ipc]
             for prototype_idx in range(self.ipc):
-                dataset_idx = int(indices[class_idx, prototype_idx])
+                dataset_idx = int(chosen[prototype_idx])
                 images[class_idx * self.ipc + prototype_idx] = self.dataset[dataset_idx][0]
         return images
 
