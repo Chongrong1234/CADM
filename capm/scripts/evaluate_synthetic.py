@@ -60,7 +60,11 @@ def main():
         dsa_strategy=str(cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
         dsa=bool(cfg.get("dsa", False)),
         diffaug_impl=str(cfg.get("diffaug_impl", "local")),
-        scheduler_type=str(ecfg.get("scheduler", "cosine")))
+        scheduler_type=str(ecfg.get("scheduler", "cosine")),
+        optimizer_type=str(ecfg.get("optimizer", "sgd")),
+        adamw_lr=(float(ecfg["adamw_lr"]) if "adamw_lr" in ecfg else None),
+        select_best=bool(ecfg.get("select_best", False)),
+        test_interval=(int(ecfg["test_interval"]) if "test_interval" in ecfg else None))
 
 
 if __name__ == "__main__":

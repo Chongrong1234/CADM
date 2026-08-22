@@ -1,142 +1,189 @@
-"""NCFM: Dataset Distillation with Neural Characteristic Function Matching."""
+"""Official NCFM condensation loop, with augmentation disabled by config.
+
+The implementation follows the public CVPR 2025 NCFM code path:
+Gaussian characteristic-function frequencies, class-wise image updates,
+calibration updates, AdamW image optimization, and interpolation between
+randomly initialized and pretrained ConvNet models.
+"""
 
 import json
+import random
+from pathlib import Path
 
 import torch
 import torch.nn.functional as F
 from torch import nn
 
-from model.embedder_pool import EmbedderPool
+from model.nets import get_net
 from registry import register_method
-from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
 
 from .base import BaseDistiller
-from .common import init_syn_from_real, real_batch_per_class
-from .gradient_matching import SiameseDiffAugment
+from .common import init_syn_from_real
 from .idc import MultiFormation
 
 
-class FrequencyCritic(nn.Module):
-    """Neural sampler for characteristic-function frequency arguments."""
-
-    def __init__(self, feature_dim: int, hidden_dim: int):
-        super().__init__()
-        self.feature_dim = feature_dim
-        self.network = nn.Sequential(
-            nn.Linear(feature_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, feature_dim),
-        )
-        self.log_scale = nn.Parameter(torch.zeros(feature_dim))
-
-    def forward(self, count: int, generator: torch.Generator, device: torch.device) -> torch.Tensor:
-        noise = torch.randn(
-            count,
-            self.feature_dim,
-            generator=generator,
-            dtype=self.log_scale.dtype,
-        ).to(device)
-        return self.network(noise) + noise * self.log_scale.exp()
-
-
-def _ncfd(
-    real: torch.Tensor,
-    synthetic: torch.Tensor,
-    frequencies: torch.Tensor,
-    amplitude_weight: float,
-    phase_weight: float,
+def _cf_loss(
+    real_features: torch.Tensor,
+    synthetic_features: torch.Tensor,
+    num_frequencies: int,
+    alpha: float,
+    beta: float,
+    generator: torch.Generator,
 ) -> torch.Tensor:
-    """Neural characteristic-function discrepancy in the complex plane."""
-    real = F.normalize(real, dim=1, eps=1e-8)
-    synthetic = F.normalize(synthetic, dim=1, eps=1e-8)
-    real_projection = frequencies @ real.T
-    synthetic_projection = frequencies @ synthetic.T
+    """Official NCFM characteristic-function loss with Gaussian frequencies."""
+    with torch.no_grad():
+        real_features = F.normalize(real_features, dim=1)
+    synthetic_features = F.normalize(synthetic_features, dim=1)
+    frequencies = torch.randn(
+        int(num_frequencies),
+        synthetic_features.shape[1],
+        generator=generator,
+        dtype=synthetic_features.dtype,
+    ).to(synthetic_features.device)
+
+    real_projection = frequencies @ real_features.T
+    synthetic_projection = frequencies @ synthetic_features.T
     real_cos = real_projection.cos().mean(dim=1)
     real_sin = real_projection.sin().mean(dim=1)
     synthetic_cos = synthetic_projection.cos().mean(dim=1)
     synthetic_sin = synthetic_projection.sin().mean(dim=1)
-    real_amplitude = torch.sqrt(real_cos.square() + real_sin.square() + 1e-12)
-    synthetic_amplitude = torch.sqrt(synthetic_cos.square() + synthetic_sin.square() + 1e-12)
+    real_amplitude = torch.sqrt(real_cos.square() + real_sin.square())
+    synthetic_amplitude = torch.sqrt(synthetic_cos.square() + synthetic_sin.square())
     amplitude = (real_amplitude - synthetic_amplitude).square()
     phase = 2 * (
         real_amplitude * synthetic_amplitude
         - real_cos * synthetic_cos
         - real_sin * synthetic_sin
     )
-    return torch.sqrt(
-        amplitude_weight * amplitude + phase_weight * phase.clamp_min(1e-12)
-    ).mean()
+    phase = phase.clamp_min(1e-12)
+    return torch.sqrt(alpha * amplitude + beta * phase).mean()
+
+
+class OfficialModelPool:
+    """Load the 20 init/trained ConvNet pairs used by official NCFM."""
+
+    def __init__(self, cfg, channel: int, num_classes: int, im_size, device: str):
+        pool_cfg = cfg["pool"]
+        self.device = torch.device(device)
+        self.arch = str(pool_cfg.get("arch", "ConvNet"))
+        self.num_models = int(pool_cfg.get("num_models", 20))
+        root = Path(pool_cfg["ckpt_dir"]) / cfg["dataset"]
+        self.init_states = []
+        self.trained_states = []
+        for model_id in range(self.num_models):
+            init_path = root / f"premodel{model_id}_init.pt"
+            trained_path = root / f"premodel{model_id}_trained.pt"
+            if not init_path.exists() or not trained_path.exists():
+                raise FileNotFoundError(
+                    "NCFM model pool is incomplete; run scripts/train_ncfm_pool.py "
+                    f"first (missing {init_path} or {trained_path})"
+                )
+            self.init_states.append(self._read_state(init_path))
+            self.trained_states.append(self._read_state(trained_path))
+
+        self.interval = get_net(self.arch, channel, num_classes, im_size).to(self.device)
+        self.final = get_net(self.arch, channel, num_classes, im_size).to(self.device)
+        self.interval.requires_grad_(False)
+        self.final.requires_grad_(False)
+        self.interval.train()
+        self.final.train()
+
+    @staticmethod
+    def _read_state(path: Path):
+        data = torch.load(path, map_location="cpu", weights_only=True)
+        return data["state_dict"] if "state_dict" in data else data
+
+    @staticmethod
+    def _copy_state(model: nn.Module, state) -> None:
+        model.load_state_dict(state, strict=True)
+
+    def sample(self, generator: torch.Generator) -> nn.Module:
+        model_id = int(torch.randint(self.num_models, (), generator=generator))
+        init_state = self.init_states[model_id]
+        trained_state = self.trained_states[model_id]
+        self._copy_state(self.final, trained_state)
+        interpolation = float(torch.rand((), generator=generator))
+        with torch.no_grad():
+            for name, parameter in self.interval.named_parameters():
+                parameter.copy_(
+                    interpolation * init_state[name].to(self.device)
+                    + (1.0 - interpolation) * trained_state[name].to(self.device)
+                )
+            for name, buffer in self.interval.named_buffers():
+                buffer.copy_(trained_state[name].to(self.device))
+        return self.interval
 
 
 class NCFMDistiller(BaseDistiller):
-    """Minimize NCFD over images while maximizing it over neural frequencies."""
+    """NCFM with no data augmentation and the official optimization schedule."""
 
     def __init__(self, args, dst_train, dst_test, device):
         super().__init__(args, dst_train, dst_test, device)
+        if bool(self.cfg.get("dsa", False)):
+            raise ValueError("Strict NCFM no-augmentation mode requires dsa=false")
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
         self.im_size = tuple(info["im_size"])
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
+        self.ecfg = self.cfg["eval"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
-        self.use_dsa = bool(self.cfg.get("dsa", False))
-        self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
-        self.official_aug_params = DiffAugmentParams()
-        self.augment = SiameseDiffAugment(
-            str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
-            int(self.cfg.get("dsa_pad", 4)),
-            self.generator,
-        )
         self.decoder = MultiFormation(
-            int(self.cfg.get("factor", 1)),
+            int(self.cfg.get("factor", 2)),
             str(self.cfg.get("decode_type", "single")),
             self.im_size,
             float(self.cfg.get("decoder_pad_value", 0.0)),
             self.generator,
         )
-        pool = self.cfg["pool"]
-        self.pool = EmbedderPool(
-            pool["archs"],
-            pool["checkpoint_epochs"],
-            pool["ckpt_dir"],
-            self.cfg["dataset"],
-            self.channel,
-            self.num_classes,
-            self.im_size,
-            device,
+        self.pool = OfficialModelPool(
+            self.cfg, self.channel, self.num_classes, self.im_size, device
         )
-        self.critics: dict[tuple[int, int], FrequencyCritic] = {}
-        self.critic_optimizers: dict[tuple[int, int], torch.optim.Optimizer] = {}
+        self.num_frequencies = int(self.cfg.get("num_frequencies", 4096))
+        self.loss_scale = float(self.cfg.get("loss_scale", 300.0))
+        self.alpha = float(self.cfg.get("amplitude_weight", 0.5))
+        self.beta = float(self.cfg.get("phase_weight", 0.5))
+        self.class_data = self._load_class_data()
+        self.class_permutations = [None] * self.num_classes
+        self.class_positions = [0] * self.num_classes
+        mean = torch.as_tensor(info.get("mean", [0.0] * self.channel), device=device)
+        std = torch.as_tensor(info.get("std", [1.0] * self.channel), device=device)
+        self.lower_bound = ((0.0 - mean) / std).view(1, -1, 1, 1)
+        self.upper_bound = ((1.0 - mean) / std).view(1, -1, 1, 1)
+        self.np_reg = None
+        if self.cfg.get("np"):
+            raise ValueError("NP regularization is not part of strict NCFM reruns")
 
-    def _augment_pair(
-        self,
-        real_images: torch.Tensor,
-        synthetic_images: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if not self.use_dsa:
-            return real_images, synthetic_images
-        if self.diffaug_impl == "official":
-            return diff_augment_official_siamese(
-                real_images,
-                synthetic_images,
-                str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
-                self.generator,
-                params=self.official_aug_params,
-            )
-        if self.diffaug_impl != "local":
-            raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
-        params = self.augment.sample(*self.im_size)
-        return self.augment.apply(real_images, params), self.augment.apply(
-            synthetic_images, params
-        )
+    def _load_class_data(self):
+        targets = torch.as_tensor(self.dst_train.targets)
+        class_data = []
+        for class_idx in range(self.num_classes):
+            indices = torch.nonzero(targets == class_idx).flatten()
+            if indices.numel() == 0:
+                raise ValueError(f"class {class_idx} has no training samples")
+            class_data.append(torch.stack([self.dst_train[int(i)][0] for i in indices]))
+        return class_data
 
-    def _synthetic_class(
-        self,
-        images: torch.Tensor,
-        labels: torch.Tensor,
-        class_idx: int,
-    ) -> torch.Tensor:
+    def _real_batches(self):
+        batch_size = int(self.dcfg["batch_real_per_class"])
+        batches = []
+        for class_idx, images in enumerate(self.class_data):
+            selected = []
+            while sum(item.shape[0] for item in selected) < batch_size:
+                permutation = self.class_permutations[class_idx]
+                position = self.class_positions[class_idx]
+                if permutation is None or position >= permutation.numel():
+                    permutation = torch.randperm(images.shape[0], generator=self.generator)
+                    position = 0
+                take = min(batch_size - sum(item.shape[0] for item in selected), permutation.numel() - position)
+                selected.append(images.index_select(0, permutation[position:position + take]))
+                position += take
+                self.class_permutations[class_idx] = permutation
+                self.class_positions[class_idx] = position
+            batches.append(torch.cat(selected, dim=0).to(self.device))
+        return batches
+
+    def _synthetic_class(self, images, labels, class_idx: int):
         decoded, decoded_labels = self.decoder.decode(
             images[labels == class_idx],
             labels[labels == class_idx],
@@ -149,63 +196,39 @@ class NCFMDistiller(BaseDistiller):
         )
         return decoded
 
-    def _expanded_artifact(
-        self,
-        images: torch.Tensor,
-        labels: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        data = []
-        targets = []
-        for class_idx in range(self.num_classes):
-            decoded, decoded_labels = self.decoder.decode(
-                images[labels == class_idx],
-                labels[labels == class_idx],
-                bound=-1,
-            )
-            data.append(decoded)
-            targets.append(decoded_labels)
-        return torch.cat(data).detach().cpu(), torch.cat(targets).detach().cpu()
+    @staticmethod
+    def _features(net: nn.Module, images: torch.Tensor) -> torch.Tensor:
+        with net.embedding_recorder:
+            net(images)
+            return net.embedding_recorder.embedding
 
-    def _critic(self, view, feature_dim: int) -> FrequencyCritic:
-        critic = self.critics.get(view)
-        if critic is None:
-            critic = FrequencyCritic(
-                feature_dim, int(self.cfg["critic_hidden_dim"])
-            ).to(self.pool.device)
-            self.critics[view] = critic
-            self.critic_optimizers[view] = torch.optim.Adam(
-                critic.parameters(), lr=float(self.cfg["critic_lr"])
-            )
-        return critic
-
-    def _class_features(
-        self,
-        net: nn.Module,
-        real_images: torch.Tensor,
-        synthetic_images: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        real_features = EmbedderPool.forward_embed(net, real_images).detach()
-        synthetic_features = EmbedderPool.forward_embed(net, synthetic_images)
-        return real_features, synthetic_features
-
-    def _discrepancy(
-        self,
-        critic: FrequencyCritic,
-        real_features: torch.Tensor,
-        synthetic_features: torch.Tensor,
-    ) -> torch.Tensor:
-        frequencies = critic(
-            int(self.cfg["num_frequencies"]),
-            self.generator,
-            self.pool.device,
-        )
-        return _ncfd(
+    def _match_loss(self, net, real_images, synthetic_images):
+        with torch.no_grad():
+            real_features = self._features(net, real_images)
+        synthetic_features = self._features(net, synthetic_images)
+        return self.loss_scale * _cf_loss(
             real_features,
             synthetic_features,
-            frequencies,
-            float(self.cfg["amplitude_weight"]),
-            float(self.cfg["phase_weight"]),
-        ) * float(self.cfg.get("loss_scale", 300.0))
+            self.num_frequencies,
+            self.alpha,
+            self.beta,
+            self.generator,
+        )
+
+    def _expanded_artifact(self, images, labels):
+        all_images = []
+        all_labels = []
+        for class_idx in range(self.num_classes):
+            decoded, decoded_labels = self.decoder.decode(
+                images[labels == class_idx], labels[labels == class_idx], bound=-1
+            )
+            all_images.append(decoded)
+            all_labels.append(decoded_labels)
+        return torch.cat(all_images).detach().cpu(), torch.cat(all_labels).detach().cpu()
+
+    def _clamp_images(self, images):
+        with torch.no_grad():
+            images.copy_(torch.maximum(torch.minimum(images, self.upper_bound), self.lower_bound))
 
     def distill(self):
         images, labels = init_syn_from_real(
@@ -215,101 +238,70 @@ class NCFMDistiller(BaseDistiller):
             self.channel,
             self.im_size,
             generator=self.generator,
-            init=str(self.cfg.get("init", "real")),
-            factor=int(self.cfg.get("factor", 1)),
+            init="mix",
+            factor=int(self.cfg.get("factor", 2)),
         )
         images = nn.Parameter(images.to(self.device))
         labels = labels.to(self.device)
-        optimizer_name = str(self.cfg.get("image_optimizer", "sgd")).lower()
-        if optimizer_name == "adamw":
-            image_optimizer = torch.optim.AdamW(
-                [images],
-                lr=float(self.dcfg["image_lr"]),
-                weight_decay=float(self.cfg.get("image_weight_decay", 0.0)),
-            )
-        elif optimizer_name == "adam":
-            image_optimizer = torch.optim.Adam([images], lr=float(self.dcfg["image_lr"]))
-        else:
-            image_optimizer = torch.optim.SGD(
-                [images],
-                lr=float(self.dcfg["image_lr"]),
-                momentum=float(self.dcfg["image_momentum"]),
-            )
-        image_scheduler = None
-        if str(self.cfg.get("image_scheduler", "none")).lower() == "reduce_on_plateau":
-            image_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-                image_optimizer,
-                mode="min",
-                factor=float(self.cfg.get("image_scheduler_factor", 0.5)),
-                patience=int(self.cfg.get("image_scheduler_patience", 500)),
-            )
+        optimizer = torch.optim.AdamW(
+            [images],
+            lr=float(self.dcfg.get("image_lr", 0.001)),
+            weight_decay=float(
+                self.cfg.get("image_weight_decay", self.dcfg.get("image_weight_decay", 5e-4))
+            ),
+        )
+        scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            optimizer,
+            mode="min",
+            factor=float(
+                self.cfg.get("image_scheduler_factor", self.dcfg.get("image_scheduler_factor", 0.5))
+            ),
+            patience=int(
+                self.cfg.get("image_scheduler_patience", self.dcfg.get("image_scheduler_patience", 500))
+            ),
+        )
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
-            view = self.pool.sample_views(1, self.generator)[0]
-            net = self.pool.get(view)
-            real_by_class = real_batch_per_class(
-                self.dst_train,
-                self.num_classes,
-                int(self.dcfg["batch_real_per_class"]),
-                generator=self.generator,
-            )
-            first_real = real_by_class[0].to(self.device)
-            first_synthetic = self._synthetic_class(images, labels, 0)
-            real_features, synthetic_features = self._class_features(
-                net, first_real, first_synthetic)
-            critic = self._critic(view, real_features.shape[1])
-            critic_optimizer = self.critic_optimizers[view]
-
-            critic_losses = []
-            for _ in range(int(self.cfg["critic_steps"])):
-                critic_optimizer.zero_grad(set_to_none=True)
-                total = images.new_zeros(())
-                for class_idx in range(self.num_classes):
-                    real_images = real_by_class[class_idx].to(self.device)
-                    synthetic_images = self._synthetic_class(images, labels, class_idx).detach()
-                    real_images, synthetic_images = self._augment_pair(
-                        real_images, synthetic_images)
-                    real_features, synthetic_features = self._class_features(
-                        net, real_images, synthetic_images)
-                    total = total + self._discrepancy(
-                        critic, real_features, synthetic_features)
-                objective = -total / self.num_classes
-                objective.backward()
-                critic_optimizer.step()
-                critic_losses.append(float((-objective).detach()))
-
-            for parameter in critic.parameters():
-                parameter.requires_grad_(False)
-            image_optimizer.zero_grad(set_to_none=True)
-            image_loss = images.new_zeros(())
+            self._clamp_images(images)
+            net = self.pool.sample(self.generator)
+            real_by_class = self._real_batches()
+            match_losses = []
             for class_idx in range(self.num_classes):
-                real_images = real_by_class[class_idx].to(self.device)
-                synthetic_images = self._synthetic_class(images, labels, class_idx)
-                real_images, synthetic_images = self._augment_pair(
-                    real_images, synthetic_images)
-                real_features, synthetic_features = self._class_features(
-                    net, real_images, synthetic_images)
-                image_loss = image_loss + self._discrepancy(
-                    critic, real_features, synthetic_features)
-            image_loss = image_loss / self.num_classes
-            image_loss.backward()
-            image_optimizer.step()
-            if image_scheduler is not None:
-                image_scheduler.step(float(image_loss.detach()))
-            for parameter in critic.parameters():
-                parameter.requires_grad_(True)
+                synthetic = self._synthetic_class(images, labels, class_idx)
+                loss = self._match_loss(net, real_by_class[class_idx], synthetic)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                match_losses.append(float(loss.detach()))
 
+            calibration_losses = []
+            for class_idx in range(self.num_classes):
+                synthetic = self._synthetic_class(images, labels, class_idx)
+                targets = torch.full(
+                    (synthetic.shape[0],), class_idx, dtype=torch.long, device=self.device
+                )
+                loss = F.cross_entropy(self.pool.final(synthetic), targets)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                optimizer.step()
+                calibration_losses.append(float(loss.detach()))
+
+            current_loss = (sum(match_losses) + sum(calibration_losses)) / self.num_classes
+            scheduler.step(current_loss)
             record = {
                 "iter": iteration,
-                "loss": float(image_loss.detach()),
-                "critic": sum(critic_losses) / len(critic_losses),
-                "view": self.pool.view_name(view),
+                "match_loss": sum(match_losses) / self.num_classes,
+                "calibration_loss": sum(calibration_losses) / self.num_classes,
+                "loss": current_loss,
+                "lr": optimizer.param_groups[0]["lr"],
             }
             history.append(record)
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
-                    f"[ncfm {iteration}/{self.dcfg['iterations']}] "
-                    f"loss={record['loss']:.4f} critic={record['critic']:.4f}"
+                    f"[ncfm_noaug {iteration}/{self.dcfg['iterations']}] "
+                    f"match={record['match_loss']:.4f} "
+                    f"calib={record['calibration_loss']:.4f} "
+                    f"lr={record['lr']:.6g}"
                 )
 
         output_images, output_labels = self._expanded_artifact(images, labels)
@@ -320,18 +312,22 @@ class NCFMDistiller(BaseDistiller):
             "labels": output_labels,
             "info": {
                 "final_loss": history[-1]["loss"],
+                "final_match_loss": history[-1]["match_loss"],
+                "final_calibration_loss": history[-1]["calibration_loss"],
                 "iterations": int(self.dcfg["iterations"]),
                 "stored_ipc": self.ipc,
                 "expanded_samples": int(output_images.shape[0]),
+                "augmentation": "none",
+                "official_model_pool": int(self.pool.num_models),
             },
         }
 
 
 @register_method("ncfm", "distiller")
 class NCFM(NCFMDistiller):
-    """Registered NCFM entrypoint."""
+    """Strict NCFM entrypoint; configuration must disable augmentation."""
 
 
 @register_method("ncfm_noaug", "distiller")
 class NCFMNoAug(NCFMDistiller):
-    """Registered NCFM-without-augmentation entrypoint (dsa=false config)."""
+    """Compatibility name for the strict no-augmentation NCFM rerun."""

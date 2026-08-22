@@ -110,6 +110,9 @@ def train_net(
     snapshot_dir: Optional[str] = None,
     snapshot_meta: Optional[dict] = None,
     test_interval: int = 1,
+    optimizer_type: str = "sgd",
+    adamw_lr: Optional[float] = None,
+    select_best: bool = False,
 ) -> float:
     """Train one network and write each requested epoch checkpoint."""
 
@@ -127,13 +130,22 @@ def train_net(
     )
     net.to(device)
     criterion = nn.CrossEntropyLoss().to(device)
-    optimizer = torch.optim.SGD(
-        net.parameters(),
-        lr,
-        momentum=momentum,
-        weight_decay=weight_decay,
-        nesterov=nesterov,
-    )
+    if str(optimizer_type).lower() == "adamw":
+        optimizer = torch.optim.AdamW(
+            net.parameters(),
+            lr=float(adamw_lr if adamw_lr is not None else lr),
+            weight_decay=weight_decay,
+        )
+    elif str(optimizer_type).lower() == "sgd":
+        optimizer = torch.optim.SGD(
+            net.parameters(),
+            lr,
+            momentum=momentum,
+            weight_decay=weight_decay,
+            nesterov=nesterov,
+        )
+    else:
+        raise ValueError(f"Unknown optimizer_type: {optimizer_type}")
     scheduler_type = scheduler_type.lower()
     if scheduler_type == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -152,12 +164,20 @@ def train_net(
             gamma=0.2,
         )
         scheduler_step_per_batch = False
+    elif scheduler_type == "step_quarters":
+        scheduler = torch.optim.lr_scheduler.MultiStepLR(
+            optimizer,
+            milestones=[epochs // 5, 2 * epochs // 5, 3 * epochs // 5, 4 * epochs // 5],
+            gamma=0.5,
+        )
+        scheduler_step_per_batch = False
     else:
         raise ValueError(f"Unknown scheduler_type: {scheduler_type}")
     if snapshot_epochs and snapshot_dir is not None:
         os.makedirs(snapshot_dir, exist_ok=True)
 
     accuracy = 0.0
+    best_accuracy = 0.0
     for epoch in range(1, epochs + 1):
         should_test = (
             epoch == epochs
@@ -191,6 +211,7 @@ def train_net(
         if should_test:
             test_stats = _test_epoch(net, loader_te, criterion, device, epoch, epoch_print_freq)
             accuracy = test_stats["top1"]
+            best_accuracy = max(best_accuracy, accuracy)
         if log_epoch:
             test_text = f"{accuracy:.2f}" if should_test else "NA"
             print(
@@ -209,7 +230,7 @@ def train_net(
                 os.path.join(snapshot_dir, filename),
             )
             print(f"[snapshot] epoch {epoch} -> {filename} (acc {accuracy:.2f})")
-    return accuracy
+    return best_accuracy if select_best else accuracy
 
 
 def evaluate_syn(
@@ -238,6 +259,10 @@ def evaluate_syn(
     dsa: bool = False,
     diffaug_impl: str = "local",
     scheduler_type: str = "cosine",
+    optimizer_type: str = "sgd",
+    adamw_lr: Optional[float] = None,
+    select_best: bool = False,
+    test_interval: Optional[int] = None,
 ) -> Dict[str, float]:
     """Train each evaluation architecture on the synthetic artifact."""
 
@@ -288,7 +313,10 @@ def evaluate_syn(
                 num_workers=num_workers,
                 augment_fn=augment_fn,
                 scheduler_type=scheduler_type,
-                test_interval=epochs,
+                test_interval=int(test_interval or epochs),
+                optimizer_type=optimizer_type,
+                adamw_lr=adamw_lr,
+                select_best=select_best,
             ))
         repeat_details[arch] = repeat_accs
         accuracies[arch] = statistics.fmean(repeat_accs)
