@@ -1,6 +1,6 @@
 # Official NCFM CIFAR-10 IPC=10 recipe, with all augmentation disabled.
 dataset: CIFAR10
-data_path: /root/autodl-tmp
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
 normalization: dm_official
 seed: 42
 

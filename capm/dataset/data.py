@@ -201,7 +201,7 @@ _LOADERS = {
 }
 
 
-def load_dataset(name: str, data_path: str, normalization: str | None = None):
+def load_dataset(name: str, data_path: str | None = None, normalization: str | None = None):
     """Load one real dataset."""
     name = normalize_name(name)
     if name == "CIFAR10" and normalization in {"dm_official", "official_dm"}:

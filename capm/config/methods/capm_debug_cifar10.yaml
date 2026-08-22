@@ -1,6 +1,6 @@
 # Fast CAPM smoke recipe: CIFAR-10, IPC=1, one MLP checkpoint.
 dataset: CIFAR10
-data_path: /root/autodl-tmp
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
 seed: 42
 
 ipc: 1

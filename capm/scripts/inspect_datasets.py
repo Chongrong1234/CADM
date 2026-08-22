@@ -5,9 +5,9 @@ import os
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, os.path.join(ROOT, "dataset"))
+sys.path.insert(0, ROOT)
 
-from paths import normalize_name, resolve_data_path
+from dataset.paths import default_data_root, normalize_name, resolve_data_path
 
 
 def _ready(name: str, data_path: str) -> bool:
@@ -39,14 +39,16 @@ def _ready(name: str, data_path: str) -> bool:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-path", default="/root/autodl-tmp")
+    parser.add_argument("--data-path", default=None,
+                        help="data root; defaults to $CADM_DATA_ROOT or the built-in default")
     parser.add_argument("--datasets", nargs="+",
                         default=["CIFAR10", "CIFAR100", "SVHN", "TinyImageNet", "MNIST"])
     args = parser.parse_args()
+    data_path = args.data_path or str(default_data_root())
     for raw in args.datasets:
         name = normalize_name(raw)
-        resolved = resolve_data_path(name, args.data_path)
-        print(f"{raw:14s} -> {name:12s} root={resolved} ready={_ready(name, args.data_path)}")
+        resolved = resolve_data_path(name, data_path)
+        print(f"{raw:14s} -> {name:12s} root={resolved} ready={_ready(name, data_path)}")
 
 
 if __name__ == "__main__":
