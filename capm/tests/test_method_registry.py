@@ -18,6 +18,7 @@ EXPECTED = {
     "cafe": "distiller",
     "cafe_dsa": "distiller",
     "datadam": "distiller",
+    "capm": "distiller",
     "dm": "distiller",
     "dm_pool_oracle_centroid": "distiller",
     "idm": "distiller",

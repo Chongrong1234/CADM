@@ -14,7 +14,8 @@ def test_method_registry_loads_the_active_implementations():
     from registry import get_method, list_methods
 
     assert get_method("dm") is not None
-    assert "capm" not in list_methods()
+    # Phase 3 起 CAPM 并入统一 registry（单进程入口；DDP 仍走 scripts/run_capm.py）。
+    assert list_methods()["capm"] == "distiller"
 
 
 def test_project_layout_files_exist():
@@ -45,7 +46,8 @@ def test_project_layout_files_exist():
 
     assert not os.path.exists(os.path.join(ROOT, "configs"))
     assert not os.path.exists(os.path.join(ROOT, "config/recipes"))
-    assert not os.path.exists(os.path.join(ROOT, "config/methods/capm.yaml"))
+    # Phase 3 起 capm 走严格合并默认配置（config/methods/capm.yaml）。
+    assert os.path.exists(os.path.join(ROOT, "config/methods/capm.yaml"))
     assert not os.path.exists(os.path.join(ROOT, "script"))
     assert not os.path.exists(os.path.join(ROOT, "method/dm_family"))
     assert not os.path.exists(os.path.join(ROOT, "method/prototype.py"))
