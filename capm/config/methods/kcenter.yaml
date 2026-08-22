@@ -1,6 +1,6 @@
 # K-Center：贪心覆盖 coreset（DeepCore kCenterGreedy 适配）
 dataset: CIFAR10
-data_path: /root/autodl-tmp
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
 normalization: dm_official
 seed: 42
 

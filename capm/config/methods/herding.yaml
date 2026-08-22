@@ -1,6 +1,6 @@
 # Herding：贪心类均值逼近 coreset（DeepCore Herding 适配）
 dataset: CIFAR10
-data_path: /root/autodl-tmp
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
 normalization: dm_official
 seed: 42
 

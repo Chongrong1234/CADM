@@ -24,7 +24,8 @@ from utils.seed import set_seeds
 def parse_args():
     parser = argparse.ArgumentParser(description="Pretrain NCFM model pool")
     parser.add_argument("--dataset", default="CIFAR10")
-    parser.add_argument("--data-path", default="/root/autodl-tmp")
+    parser.add_argument("--data-path", default=None,
+                        help="data root; defaults to $CADM_DATA_ROOT or the built-in default")
     parser.add_argument("--normalization", default="dm_official")
     parser.add_argument("--arch", default="ConvNet")
     parser.add_argument("--num-models", type=int, default=20)

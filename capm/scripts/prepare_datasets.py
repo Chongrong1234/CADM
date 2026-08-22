@@ -1,4 +1,4 @@
-"""Prepare experiment datasets under /root/autodl-tmp.
+"""Prepare experiment datasets under the resolved data root.
 
 The script copies CIFAR archives from /root/autodl-pub when present, then uses
 the project loader/torchvision to materialize the requested datasets.
@@ -15,6 +15,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from dataset import load_dataset
+from dataset.paths import default_data_root
 
 
 DATASETS = ["CIFAR10", "CIFAR100", "SVHN", "TinyImageNet", "MNIST"]
@@ -68,12 +69,13 @@ def _prepare_tiny_imagenet(data_path: Path) -> None:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--data-path", default="/root/autodl-tmp")
+    parser.add_argument("--data-path", default=None,
+                        help="data root; defaults to $CADM_DATA_ROOT or the built-in default")
     parser.add_argument("--source-path", default="/root/autodl-pub")
     parser.add_argument("--datasets", nargs="+", default=DATASETS)
     args = parser.parse_args()
 
-    data_path = Path(args.data_path)
+    data_path = Path(args.data_path) if args.data_path else default_data_root()
     source_path = Path(args.source_path)
     data_path.mkdir(parents=True, exist_ok=True)
 
