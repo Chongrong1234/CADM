@@ -5,6 +5,7 @@ import torch
 
 from loss.capm import (
     class_mean_loss,
+    batched_greedy_prototype_loss,
     ema_tanh_balanced_loss,
     greedy_prototype_loss,
     nearest_prototype_loss,
@@ -123,6 +124,42 @@ def test_greedy_prototype_loss_tie_rows_keep_loss_value():
         greedy_prototype_loss(features, prototypes),
         _greedy_prototype_loss_legacy(features, prototypes),
     )
+
+
+@pytest.mark.parametrize(
+    "num_classes,num_items,feature_dim", [(1, 1, 3), (3, 2, 5), (10, 10, 7), (4, 17, 4)]
+)
+def test_batched_greedy_matches_per_class_bitwise(num_classes, num_items, feature_dim):
+    """跨类共享选择循环必须与逐类 greedy_prototype_loss 逐位一致（含梯度）。"""
+    generator = torch.Generator().manual_seed(num_classes * 1000 + num_items * 10 + feature_dim)
+    features_list: list[torch.Tensor] = []
+    reference_features_list: list[torch.Tensor] = []
+    prototypes_list: list[torch.Tensor] = []
+    for _ in range(num_classes):
+        prototypes = torch.randn(num_items, feature_dim, generator=generator)
+        features = torch.randn(num_items, feature_dim, generator=generator)
+        prototypes_list.append(prototypes)
+        features_list.append(features.requires_grad_(True))
+        reference_features_list.append(features.detach().clone().requires_grad_(True))
+
+    batched = batched_greedy_prototype_loss(features_list, prototypes_list)
+    reference = torch.stack(
+        [
+            greedy_prototype_loss(features, prototypes)
+            for features, prototypes in zip(reference_features_list, prototypes_list)
+        ]
+    )
+    assert torch.equal(batched, reference)
+
+    batched.sum().backward()
+    reference.sum().backward()
+    for features, reference_features in zip(features_list, reference_features_list):
+        assert torch.equal(features.grad, reference_features.grad)
+
+
+def test_batched_greedy_rejects_mismatched_counts():
+    with pytest.raises(ValueError, match="same number"):
+        batched_greedy_prototype_loss([torch.randn(2, 3)], [torch.randn(1, 3)])
 
 
 def test_soft_weighted_prototype_loss_accepts_nonuniform_masses_and_backpropagates():

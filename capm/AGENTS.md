@@ -117,3 +117,24 @@ nsys stats --report nvtx_pushpop_sum logs/profiling/<run>.nsys-rep
 # 算子级瓶颈
 python scripts/run_capm.py --config ... --profile   # 或 CAPM_PROFILE=1
 ```
+
+## 8. 性能与数值约定（2026-08-23 P0 起）
+
+- `utils/seed.py::set_seeds` 除播种外会开启 matmul TF32
+  （`torch.backends.cuda.matmul.allow_tf32`，conv 的 TF32 本就是 torch 默认）与
+  `cudnn.benchmark`。matmul 低阶位因此与纯 fp32 不同；需逐位对照旧行为时设
+  `CAPM_PERF_STRICT=1` 关闭这两个开关。
+- 蒸馏回路经 GPU 反向的 cuDNN wgrad 等 kernel 运行间本身非确定（未开
+  `torch.use_deterministic_algorithms`）：同代码同 seed 两次运行也不逐位一致。
+  验证"数值不变"时只对纯前向路径要求逐位一致（如 iter-1 loss、ncfm match_loss），
+  其余看 pytest 与 loss 曲线形态。
+- 蒸馏/评测循环的日志标量一律在 device 侧 fp64 累加、每 iter 至多一次同步取回
+  （或打印点同步），不在 per-class 热循环里 `float()`；real batch 经
+  `real_batch_per_class(..., device=self.device)` 常驻 GPU（CIFAR10 ~600MB）。
+- 蒸馏每 step 重建随机网络（CPU 构建 + dummy 前向 + H2D）仍是已知热区，
+  属 P2 候选（涉及 RNG 流，需协议层面确认）。
+- 已完成的热区优化（数值逐位不变，见 tests/test_diffaugment.py 与
+  tests/test_capm_loss.py 的一致性断言）：Siamese 增广 token 每类预采样一次、
+  同 seed 两次调用复用（`method/capm.py::_augment_pair`），每步省
+  num_classes 次 GPU→CPU 同步；greedy NP 的 masked-argmin 选择循环跨类
+  批量化（`loss/capm.py::batched_greedy_prototype_loss`），前向仍逐类。

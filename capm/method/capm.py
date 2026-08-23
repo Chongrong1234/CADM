@@ -16,12 +16,20 @@ import torch
 import torch.distributed as dist
 from torch import nn
 
-from loss.capm import EmaTanhBalancer, prototype_matching_loss
+from loss.capm import (
+    EmaTanhBalancer,
+    batched_greedy_prototype_loss,
+    prototype_matching_loss,
+)
 from model.embedder_pool import EmbedderPool, ViewKey
 from model.nets import get_net
 from registry import register_method
 from utils.capm_targets import precompute_targets
-from utils.diffaugment import DiffAugmentParams, diff_augment_official
+from utils.diffaugment import (
+    DiffAugmentParams,
+    diff_augment_official,
+    sample_augment_token,
+)
 from utils.evaluate import train_net
 from utils.profiling import nvtx_range
 from utils.tensorboard_logging import add_history_record, create_summary_writer
@@ -34,6 +42,22 @@ from .common import (
     real_batch_per_class,
 )
 from .gradient_matching import SiameseDiffAugment
+from .idc import MultiFormation
+
+
+def capm_effective_ipc(cfg: dict) -> int:
+    """Number of decoded synthetic images represented by one CAPM artifact.
+
+    ``ipc`` remains the number of learnable base images.  IDC-style factor
+    decoding expands each base image into ``factor²`` full-resolution crops;
+    the base prototype bank is expanded in-memory by the same factor so
+    greedy matching remains one-to-one over decoded images.
+    """
+    base_ipc = int(cfg["ipc"])
+    factor = int(cfg.get("factor", 1))
+    if factor < 1:
+        raise ValueError("CAPM factor must be at least 1")
+    return base_ipc * factor * factor
 
 
 def build_embedder_pool(
@@ -85,6 +109,10 @@ class CAPMDistiller:
         self.num_classes = num_classes
         self.im_size = tuple(im_size)
         self.ipc = int(cfg["ipc"])
+        self.factor = int(cfg.get("factor", 1))
+        if self.factor < 1:
+            raise ValueError("CAPM factor must be at least 1")
+        self.effective_ipc = self.ipc * self.factor * self.factor
         self.device = torch.device(device)
         self.lambda_np = float(cfg["lambda_np"])
         self.dm_model = str(
@@ -101,6 +129,10 @@ class CAPMDistiller:
         # augmented data in the view's normalized feature space.
         self.np_use_dsa = self.use_dsa
         self.diffaug_impl = str(cfg.get("diffaug_impl", "local"))
+        # official DiffAugment 下 NP 分支的合成图增强与 DM 分支同 seed、逐位一致，
+        # 可直接复用 DM 的增强结果；local 实现各自采样（不可复用）；无增强时
+        # 两者都是恒等（可复用）。
+        self.np_reuses_dm_augmented = (not self.use_dsa) or self.diffaug_impl == "official"
         self.loss_reduction = str(cfg.get("loss_reduction", "sum"))
         if self.loss_reduction not in {"mean", "sum"}:
             raise ValueError("loss_reduction must be 'mean' or 'sum'")
@@ -163,6 +195,13 @@ class CAPMDistiller:
         self.dm_generator = torch.Generator().manual_seed(seed)
         self.view_generator = torch.Generator().manual_seed(seed)
         self.net_generator = torch.Generator().manual_seed(seed)
+        self.decoder = MultiFormation(
+            self.factor,
+            "single",
+            self.im_size,
+            0.0,
+            self.dm_generator,
+        )
         # Dedicated stream for random prototype assignment so the view/DM
         # streams stay identical to the greedy/nearest runs at the same seed.
         self.assignment_generator = torch.Generator().manual_seed(seed + 7919)
@@ -306,6 +345,13 @@ class CAPMDistiller:
             )
         else:
             prototype_weights = prototype_weights[class_idx].to(self.device)
+        if self.factor > 1:
+            # Keep the teacher bank at the canonical base IPC for a clean
+            # parameterization ablation, while giving each decoded quadrant a
+            # corresponding prototype slot for matching.
+            repeat = self.factor * self.factor
+            prototypes = prototypes.repeat_interleave(repeat, dim=0)
+            prototype_weights = prototype_weights.repeat_interleave(repeat) / repeat
         staged = {
             "feature_mean": target["feature_mean"].to(self.device),
             "feature_std": target["feature_std"].to(self.device),
@@ -346,24 +392,42 @@ class CAPMDistiller:
         if self.diffaug_impl == "official":
             if seed is None:
                 seed = int(torch.randint(0, 100000, (), generator=self.dm_generator))
+            # 预采样一次 token 传给两次调用：与两次调用各自内部采样逐位一致
+            # （同 seed 必得同 token，见 utils.diffaugment.sample_augment_token），
+            # 每对省一次 GPU→CPU 同步。
+            token = sample_augment_token(
+                self.dsa_strategy, seed, self.official_aug_params, real_images.device
+            )
             return (
                 diff_augment_official(
                     real_images,
                     self.dsa_strategy,
                     seed=seed,
                     params=self.official_aug_params,
+                    token=token,
                 ),
                 diff_augment_official(
                     synthetic_images,
                     self.dsa_strategy,
                     seed=seed,
                     params=self.official_aug_params,
+                    token=token,
                 ),
             )
         if self.diffaug_impl != "local":
             raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
         params = self.augment.sample(*real_images.shape[-2:])
         return self.augment.apply(real_images, params), self.augment.apply(synthetic_images, params)
+
+    def _decoded_class_images(self, class_idx: int) -> torch.Tensor:
+        """Decode one learnable class block into full-resolution images."""
+        start = class_idx * self.ipc
+        images = self.S[start : start + self.ipc]
+        if self.factor == 1:
+            return images
+        labels = self.labels[start : start + self.ipc].to(images.device)
+        decoded, _ = self.decoder.decode(images, labels, bound=-1)
+        return decoded
 
     def _augment_synthetic(
         self,
@@ -409,7 +473,7 @@ class CAPMDistiller:
         augment_seed: int | None,
     ) -> torch.Tensor:
         start = class_idx * self.ipc
-        synthetic_images = self.S[start:start + self.ipc]
+        synthetic_images = self._decoded_class_images(class_idx)
         real_images, synthetic_images = self._augment_pair(
             real_images.to(self.device),
             synthetic_images,
@@ -425,8 +489,12 @@ class CAPMDistiller:
         owned_classes: List[int],
         real_by_class: Dict[int, torch.Tensor],
         augment_seeds: List,
-    ) -> torch.Tensor:
+    ) -> tuple[torch.Tensor, List[torch.Tensor]]:
         """各类 DM loss（[len(owned_classes)]），真实/合成两路前向各合并为一次。
+
+        返回 ``(losses, syn_augs)``：``syn_augs`` 是各类增强后的合成图。
+        official DiffAugment（或无增强）下它与 ``_augment_synthetic`` 同 seed
+        重算的结果逐位一致，NP 分支直接复用，省掉每类一遍重复的增强计算。
 
         增强仍按类用各自的 seed 逐类施加（采样到的变换与逐类循环完全一致），
         前向在拼接后的大 batch 上跑一次，逐类损失在对应特征切片上用不变的
@@ -438,7 +506,7 @@ class CAPMDistiller:
         for class_idx in owned_classes:
             real_images, synthetic_images = self._augment_pair(
                 real_by_class[class_idx].to(self.device),
-                self.S[class_idx * self.ipc:(class_idx + 1) * self.ipc],
+                self._decoded_class_images(class_idx),
                 seed=augment_seeds[class_idx],
             )
             real_augs.append(real_images)
@@ -449,25 +517,45 @@ class CAPMDistiller:
         losses = [
             self._dm_feature_loss(
                 real_features[i * batch_real:(i + 1) * batch_real],
-                synthetic_features[i * self.ipc:(i + 1) * self.ipc],
+                synthetic_features[
+                    i * self.effective_ipc : (i + 1) * self.effective_ipc
+                ],
             )
             for i in range(len(owned_classes))
         ]
-        return torch.stack(losses)
+        return torch.stack(losses), syn_augs
+
+    def _centroid_class_features(
+        self,
+        view: ViewKey,
+        class_idx: int,
+        augment_seed: int | None = None,
+        augmented_images: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """合成图在该 view 下归一化后的特征（不含匹配损失）。"""
+        if augmented_images is None:
+            images = self._decoded_class_images(class_idx)
+            images = self._augment_synthetic(images, seed=augment_seed)
+        else:
+            # 调用方保证与 _augment_synthetic 同 seed 的输出逐位一致
+            # （official DiffAugment 或无增强，见 self.np_reuses_dm_augmented）。
+            images = augmented_images
+        target = self._target(view, class_idx)
+        features = self.pool.forward_embed(self.pool.get(view), images)
+        # Normalize in this view's fixed real-data coordinate system.
+        return (features - target["feature_mean"]) / target["feature_std"]
 
     def _centroid_class_loss(
         self,
         view: ViewKey,
         class_idx: int,
         augment_seed: int | None = None,
+        augmented_images: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        start = class_idx * self.ipc
-        images = self.S[start:start + self.ipc]
-        images = self._augment_synthetic(images, seed=augment_seed)
         target = self._target(view, class_idx)
-        features = self.pool.forward_embed(self.pool.get(view), images)
-        # Normalize in this view's fixed real-data coordinate system.
-        features = (features - target["feature_mean"]) / target["feature_std"]
+        features = self._centroid_class_features(
+            view, class_idx, augment_seed, augmented_images
+        )
         return prototype_matching_loss(
             self.prototype_matching,
             features,
@@ -476,6 +564,56 @@ class CAPMDistiller:
             generator=self.assignment_generator,
             ot_epsilon=self.prototype_ot_epsilon,
             ot_iterations=self.prototype_ot_iterations,
+        )
+
+    def _np_losses_greedy_batched(
+        self,
+        sampled_views: List[ViewKey],
+        owned_classes: List[int],
+        augment_seeds: List,
+        syn_augs: List[torch.Tensor],
+    ) -> torch.Tensor:
+        """greedy 模式的各类 NP 损失（[len(owned_classes)]）。
+
+        前向仍逐类进行（各类采样到的 view 网络不同，无法合批）；跨类合并的
+        是 masked-argmin 选择循环——纯整数/索引操作，与逐类
+        greedy_prototype_loss 逐位一致，省掉每步 ipc×num_classes 量级的
+        小 kernel 发射。原型数逐类不一致（如 hdbscan_natural targets）时
+        回退逐类调用，行为与原实现相同。
+        """
+        features_list: List[torch.Tensor] = []
+        prototypes_list: List[torch.Tensor] = []
+        for i, class_idx in enumerate(owned_classes):
+            view = sampled_views[class_idx]
+            features_list.append(
+                self._centroid_class_features(
+                    view,
+                    class_idx,
+                    augment_seed=augment_seeds[class_idx],
+                    augmented_images=(
+                        syn_augs[i] if self.np_reuses_dm_augmented else None
+                    ),
+                )
+            )
+            prototypes_list.append(self._target(view, class_idx)["prototypes"])
+        num_items = int(features_list[0].shape[0])
+        uniform = all(
+            int(features.shape[0]) == num_items
+            and int(prototypes.shape[0]) == num_items
+            for features, prototypes in zip(features_list, prototypes_list)
+        )
+        if uniform:
+            return batched_greedy_prototype_loss(features_list, prototypes_list)
+        return torch.stack(
+            [
+                prototype_matching_loss(
+                    self.prototype_matching,
+                    features,
+                    prototypes,
+                    generator=self.assignment_generator,
+                )
+                for features, prototypes in zip(features_list, prototypes_list)
+            ]
         )
 
     @property
@@ -533,14 +671,40 @@ class CAPMDistiller:
             with torch.no_grad():
                 self.S.copy_(clamp_to_valid_range(self.S, self.image_min, self.image_max))
 
-    def save_syn(self, path: str, iteration: int) -> None:
+    def expanded_artifact(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the evaluation artifact (decoded images and class labels)."""
+        if self.factor == 1:
+            return self.S.detach().cpu(), self.labels.detach().cpu()
+        images = []
+        labels = []
+        with torch.no_grad():
+            for class_idx in range(self.num_classes):
+                decoded = self._decoded_class_images(class_idx)
+                images.append(decoded.detach().cpu())
+                labels.append(
+                    torch.full(
+                        (decoded.shape[0],),
+                        class_idx,
+                        dtype=torch.long,
+                    )
+                )
+        return torch.cat(images), torch.cat(labels)
+
+    def save_syn(self, path: str, iteration: int, *, expand: bool = False) -> None:
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        if expand:
+            saved_images, saved_labels = self.expanded_artifact()
+        else:
+            saved_images = self.S.detach().cpu()
+            saved_labels = self.labels.detach().cpu()
         torch.save(
             {
-                "images": self.S.detach().cpu(),
-                "labels": self.labels,
+                "images": saved_images,
+                "labels": saved_labels,
                 "iteration": iteration,
                 "config": self.cfg,
+                "base_ipc": self.ipc,
+                "factor": self.factor,
             },
             path,
         )
@@ -589,22 +753,35 @@ class CAPMDistiller:
                     # DM：逐类增强（seed 与逐类循环一致）后拼成大 batch 一次前向，
                     # 与逐类循环仅差卷积核在不同 batch 形状下的浮点重结合误差。
                     with nvtx_range("capm.dm_loss"):
-                        dm_losses = self._dm_losses_batched(
+                        dm_losses, syn_augs = self._dm_losses_batched(
                             dm_net, owned_classes, real_by_class, augment_seeds
                         )
-                    # NP：各类采样到的 view 网络不同，无法合批，仍逐类前向；
+                    # NP：各类采样到的 view 网络不同，前向仍逐类；greedy 模式下
+                    # 跨类共享 masked-argmin 选择循环（与逐类调用逐位一致）。
                     # balancer.apply 逐元素作用，stack 后一次调用与逐类调用等价。
+                    # official DiffAugment 下直接复用 DM 分支的增强结果（逐位一致），
+                    # 省掉每类一遍重复增强。
                     with nvtx_range("capm.np_loss"):
-                        np_raw = torch.stack(
-                            [
-                                self._centroid_class_loss(
-                                    sampled_views[class_idx],
-                                    class_idx,
-                                    augment_seed=augment_seeds[class_idx],
-                                )
-                                for class_idx in owned_classes
-                            ]
-                        )
+                        if self.prototype_matching == "greedy":
+                            np_raw = self._np_losses_greedy_batched(
+                                sampled_views, owned_classes, augment_seeds, syn_augs
+                            )
+                        else:
+                            np_raw = torch.stack(
+                                [
+                                    self._centroid_class_loss(
+                                        sampled_views[class_idx],
+                                        class_idx,
+                                        augment_seed=augment_seeds[class_idx],
+                                        augmented_images=(
+                                            syn_augs[i]
+                                            if self.np_reuses_dm_augmented
+                                            else None
+                                        ),
+                                    )
+                                    for i, class_idx in enumerate(owned_classes)
+                                ]
+                            )
                     np_balanced = self._balanced_np_loss(np_raw)
                     # 单次反向：梯度与各 loss 逐一 backward 的累加仅差浮点重结合。
                     with nvtx_range("capm.backward"):
@@ -680,7 +857,9 @@ class CAPMDistiller:
 
             final_path = os.path.join(save_dir, "syn_final.pt")
             if self.is_rank0:
-                self.save_syn(final_path, self.iterations)
+                # Evaluation consumes the decoded artifact, so factor>1 runs
+                # report the effective IPC (base IPC × factor²).
+                self.save_syn(final_path, self.iterations, expand=True)
                 with open(os.path.join(save_dir, "history.json"), "w", encoding="utf-8") as file:
                     json.dump(history, file, ensure_ascii=False, indent=1)
                 print(f"[capm] complete, seconds={time.time() - started:.1f}, path={final_path}")
@@ -816,6 +995,8 @@ def _initialization_cache_path(cfg: dict) -> str:
     values = {
         "dataset": cfg["dataset"],
         "ipc": int(cfg["ipc"]),
+        "base_ipc": int(cfg["ipc"]),
+        "effective_ipc": capm_effective_ipc(cfg),
         "seed": int(cfg["seed"]),
         "target_arch": initialization["target_arch"],
         "target_checkpoint_epoch": int(initialization["target_checkpoint_epoch"]),
@@ -971,6 +1152,8 @@ def initialization_medoids(
         pool=init_pool,
         dataset=dataset,
         num_classes=num_classes,
+        # Initialization medoids seed the learnable base images, not the
+        # factor-expanded evaluation set.
         ipc=int(cfg["ipc"]),
         batch_size=int(cfg["precompute"]["batch_size"]),
         kmeans_iterations=int(cfg["precompute"]["kmeans_iterations"]),
@@ -998,7 +1181,9 @@ def initialization_medoids(
 def _format_cache_path(template: str, cfg: dict, extra: dict | None = None) -> str:
     values = {
         "dataset": cfg["dataset"],
-        "ipc": int(cfg["ipc"]),
+        "ipc": capm_effective_ipc(cfg),
+        "base_ipc": int(cfg["ipc"]),
+        "effective_ipc": capm_effective_ipc(cfg),
         "seed": int(cfg["seed"]),
     }
     if extra:
@@ -1144,10 +1329,8 @@ class CAPM(BaseDistiller):
             image_std=info.get("std"),
         )
         _, history = engine.run(str(self.out_dir))
-        result: Dict[str, Any] = {
-            "images": engine.S.detach().cpu(),
-            "labels": engine.labels,
-        }
+        images, labels = engine.expanded_artifact()
+        result: Dict[str, Any] = {"images": images, "labels": labels}
         if history:
             result["info"] = {"final_loss": history[-1]["loss"]}
         return result

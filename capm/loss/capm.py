@@ -82,6 +82,56 @@ def greedy_prototype_loss(
     return distances[rows, cols].mean()
 
 
+def batched_greedy_prototype_loss(
+    features_list: list[torch.Tensor],
+    prototypes_list: list[torch.Tensor],
+) -> torch.Tensor:
+    """Per-class greedy prototype losses with a single shared selection loop.
+
+    每个 (features, prototypes) 对的代价矩阵仍用与 greedy_prototype_loss 完全
+    相同的 2-D cdist 逐类计算；跨类合并的只有 masked-argmin 选择循环（纯整数
+    argmin/div/remainder 与 masked 写入，无浮点重结合、无 GPU→CPU 同步）以及
+    最后的 gather+mean。返回 [num_pairs]，与逐类调用 greedy_prototype_loss
+    再 stack 的结果一致；平局时配对身份可能不同，但选出的距离多重集合不变
+    （与 greedy_prototype_loss 的平局性质相同）。所有对的行数必须一致。
+    """
+    if len(features_list) == 0:
+        raise ValueError("batched greedy prototype matching requires at least one class")
+    if len(features_list) != len(prototypes_list):
+        raise ValueError(
+            "features/prototypes lists must have the same length, got "
+            f"{len(features_list)} and {len(prototypes_list)}"
+        )
+    costs: list[torch.Tensor] = []
+    for features, prototypes in zip(features_list, prototypes_list):
+        if features.shape[0] != prototypes.shape[0]:
+            raise ValueError(
+                "greedy prototype matching requires the same number of synthetic "
+                f"features and prototypes, got {features.shape[0]} and {prototypes.shape[0]}"
+            )
+        feature_dim = max(1, int(features.shape[-1]))
+        costs.append(torch.cdist(features, prototypes).square() / feature_dim)
+    distances = torch.stack(costs)
+    num_pairs = int(distances.shape[0])
+    num_items = int(distances.shape[1])
+    masked = distances.detach().clone()
+    blocked = torch.finfo(masked.dtype).max
+    pair_index = torch.arange(num_pairs, device=distances.device)
+    row_indices: list[torch.Tensor] = []
+    col_indices: list[torch.Tensor] = []
+    for _ in range(num_items):
+        flat_index = masked.flatten(1).argmin(dim=1)
+        row = flat_index.div(num_items, rounding_mode="floor")
+        col = flat_index.remainder(num_items)
+        row_indices.append(row)
+        col_indices.append(col)
+        masked[pair_index, row] = blocked
+        masked[pair_index, :, col] = blocked
+    rows = torch.stack(row_indices, dim=1)
+    cols = torch.stack(col_indices, dim=1)
+    return distances[pair_index.unsqueeze(1), rows, cols].mean(dim=1)
+
+
 def random_prototype_loss(
     features: torch.Tensor,
     prototypes: torch.Tensor,
