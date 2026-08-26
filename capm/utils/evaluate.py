@@ -25,8 +25,12 @@ def _train_epoch(
     print_freq: int,
     augment_fn: Optional[Callable[[torch.Tensor], torch.Tensor]] = None,
     scheduler_step_per_batch: bool = True,
+    amp: bool = False,
 ) -> Dict[str, float]:
     net.train()
+    # bf16 autocast 为 opt-in（--amp）：卷积/矩阵乘走 bf16 tensor core，
+    # cross_entropy 等归约仍按 autocast 规则在 fp32 计算；CPU 上自动禁用。
+    amp_enabled = amp and torch.device(device).type == "cuda"
     # 在 device 侧累计（loss 用 float64、正确数用 int64，逐 batch 顺序与旧 CPU
     # 累计相同，数值逐位一致），把每步两次 GPU→CPU 同步降为仅打印/收尾时同步。
     loss_sum = torch.zeros((), dtype=torch.float64, device=device)
@@ -40,8 +44,9 @@ def _train_epoch(
                 images = augment_fn(images)
         optimizer.zero_grad(set_to_none=True)
         with nvtx_range("train.forward"):
-            logits = net(images)
-            loss = criterion(logits, labels)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                logits = net(images)
+                loss = criterion(logits, labels)
         with nvtx_range("train.backward"):
             loss.backward()
         with nvtx_range("train.optimizer_step"):
@@ -73,8 +78,10 @@ def _test_epoch(
     device: str,
     epoch: int,
     print_freq: int,
+    amp: bool = False,
 ) -> Dict[str, float]:
     net.eval()
+    amp_enabled = amp and torch.device(device).type == "cuda"
     loss_sum = torch.zeros((), dtype=torch.float64, device=device)
     correct_sum = torch.zeros((), dtype=torch.int64, device=device)
     sample_sum = 0
@@ -82,8 +89,9 @@ def _test_epoch(
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
         with nvtx_range("eval.forward"):
-            logits = net(images)
-            loss = criterion(logits, labels)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+                logits = net(images)
+                loss = criterion(logits, labels)
         batch_size = labels.shape[0]
         loss_sum += loss.to(torch.float64) * batch_size
         correct_sum += logits.argmax(dim=1).eq(labels).sum()
@@ -123,6 +131,7 @@ def train_net(
     optimizer_type: str = "sgd",
     adamw_lr: Optional[float] = None,
     select_best: bool = False,
+    amp: bool = False,
 ) -> float:
     """Train one network and write each requested epoch checkpoint."""
 
@@ -220,6 +229,7 @@ def train_net(
                 epoch_print_freq,
                 augment_fn=augment_fn,
                 scheduler_step_per_batch=scheduler_step_per_batch,
+                amp=amp,
             )
         if scheduler_type == "step_half" and epoch == epochs // 2 + 1:
             for group in optimizer.param_groups:
@@ -227,7 +237,7 @@ def train_net(
         elif scheduler_type == "step_milestones" and scheduler is not None:
             scheduler.step()
         if should_test:
-            test_stats = _test_epoch(net, loader_te, criterion, device, epoch, epoch_print_freq)
+            test_stats = _test_epoch(net, loader_te, criterion, device, epoch, epoch_print_freq, amp=amp)
             accuracy = test_stats["top1"]
             best_accuracy = max(best_accuracy, accuracy)
         if log_epoch:
@@ -281,6 +291,7 @@ def evaluate_syn(
     adamw_lr: Optional[float] = None,
     select_best: bool = False,
     test_interval: Optional[int] = None,
+    amp: bool = False,
 ) -> Dict[str, float]:
     """Train each evaluation architecture on the synthetic artifact."""
 
@@ -336,6 +347,7 @@ def evaluate_syn(
                     optimizer_type=optimizer_type,
                     adamw_lr=adamw_lr,
                     select_best=select_best,
+                    amp=amp,
                 ))
         repeat_details[arch] = repeat_accs
         accuracies[arch] = statistics.fmean(repeat_accs)

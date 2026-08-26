@@ -360,6 +360,44 @@ def test_capm_soft_ot_matching_smoke(tmp_path):
     assert all(torch.isfinite(torch.tensor(item["loss"])) for item in history)
 
 
+def test_capm_factor2_decodes_effective_ipc_fourfold(tmp_path):
+    """IDC-style 2x2 decoding expands base IPC while matching 4x prototypes."""
+    dataset = _dataset()
+    pool = _pool(tmp_path)
+    targets = precompute_targets(
+        pool,
+        dataset,
+        num_classes=2,
+        ipc=2,
+        batch_size=4,
+        kmeans_iterations=3,
+        seed=0,
+        cache_path=str(tmp_path / "factor2_prototypes.pt"),
+        dataset_name="Tiny",
+    )
+    cfg = _cfg(iterations=2)
+    cfg.update({"factor": 2, "init": "mix"})
+    distiller = CAPMDistiller(
+        cfg,
+        pool,
+        targets,
+        dataset,
+        channel=3,
+        num_classes=2,
+        im_size=(32, 32),
+        device="cpu",
+    )
+    assert distiller.effective_ipc == 8
+    assert distiller._decoded_class_images(0).shape[0] == 8
+    final_path, history = distiller.run(str(tmp_path / "factor2_run"))
+    assert len(history) == 2
+    artifact = torch.load(final_path, map_location="cpu", weights_only=True)
+    assert artifact["images"].shape == (16, 3, 32, 32)
+    assert artifact["labels"].tolist() == [0] * 8 + [1] * 8
+    assert artifact["base_ipc"] == 2
+    assert artifact["factor"] == 2
+
+
 def test_capm_random_matching_smoke(tmp_path):
     dataset = _dataset()
     pool = _pool(tmp_path)

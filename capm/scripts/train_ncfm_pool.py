@@ -36,6 +36,8 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--ckpt-dir", default="checkpoints/ncfm_official")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--amp", action="store_true",
+                        help="池训练启用 bf16 autocast（仅 CUDA，默认关）")
     return parser.parse_args()
 
 
@@ -90,6 +92,7 @@ def main():
             augment_fn=None,
             scheduler_type="step_milestones",
             test_interval=args.epochs,
+            amp=args.amp,
         )
         save_state(
             init_path,

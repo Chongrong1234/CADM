@@ -30,6 +30,8 @@ def parse_args():
     p.add_argument("--ckpt-dir", default=None,
                    help="覆盖 config 的 pool.ckpt_dir（DSA 池应与默认池分目录存放）")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--amp", action="store_true",
+                   help="池训练启用 bf16 autocast（仅 CUDA，默认关）")
     return p.parse_args()
 
 
@@ -71,7 +73,7 @@ def main():
                   print_freq=int(tcfg.get("print_freq", 100)),
                   augment_fn=augment_fn,
                   snapshot_epochs=snapshot_epochs, snapshot_dir=ckpt_dir,
-                  snapshot_meta={"arch": arch})
+                  snapshot_meta={"arch": arch}, amp=args.amp)
 
 
 if __name__ == "__main__":

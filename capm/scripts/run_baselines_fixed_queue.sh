@@ -33,7 +33,7 @@ method_done() {
 }
 
 method_running() {
-  # Trailing space after the method name keeps "ncfm" from matching "ncfm_noaug".
+  # Trailing space after the method name keeps prefix matches (e.g. "ncfm") exact.
   pgrep -f "run_method\.py --method $1 " >/dev/null 2>&1
 }
 

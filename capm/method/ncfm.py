@@ -334,7 +334,7 @@ class NCFMDistiller(BaseDistiller):
             history.append(record)
             if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
                 print(
-                    f"[ncfm_noaug {iteration}/{self.dcfg['iterations']}] "
+                    f"[ncfm {iteration}/{self.dcfg['iterations']}] "
                     f"match={record['match_loss']:.4f} "
                     f"calib={record['calibration_loss']:.4f} "
                     f"lr={record['lr']:.6g}"
@@ -362,8 +362,3 @@ class NCFMDistiller(BaseDistiller):
 @register_method("ncfm", "distiller")
 class NCFM(NCFMDistiller):
     """Strict NCFM entrypoint; configuration must disable augmentation."""
-
-
-@register_method("ncfm_noaug", "distiller")
-class NCFMNoAug(NCFMDistiller):
-    """Compatibility name for the strict no-augmentation NCFM rerun."""

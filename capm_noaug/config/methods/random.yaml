@@ -1,0 +1,25 @@
+# Random：每类均匀无放回随机抽样 ipc 张的 coreset 基线（无网络、无训练）
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

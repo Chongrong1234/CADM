@@ -24,6 +24,8 @@ def parse_args():
     parser = argparse.ArgumentParser(description="训练 DANCE 初始/最终模型对")
     parser.add_argument("--config", default=None, help="可选 DANCE 配置覆盖文件")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--amp", action="store_true",
+                        help="预训练启用 bf16 autocast（仅 CUDA，默认关）")
     return parser.parse_args()
 
 
@@ -67,6 +69,7 @@ def main():
             print_freq=int(pretrain["print_freq"]),
             augment_fn=augment_fn,
             scheduler_type=str(pretrain.get("scheduler", "cosine")),
+            amp=args.amp,
         )
         torch.save(
             {

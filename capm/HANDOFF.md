@@ -95,6 +95,89 @@ Active workers (2026-08-21):
   CONFIG=...hdbscan_natural.yaml MTAG_PREFIX=hdbnat LOG_ROOT=.../hdbnat_3seed PARALLEL=2
   bash scripts/run_capm_hdbscan_queue.sh`。
 
+Active workers (2026-08-24):
+
+| tmux session | GPU | Jobs | Status |
+| --- | ---: | --- | --- |
+| `noaug_q_gpu0` | 0 | 无增强纯 base 重跑：`dm_noaug dc dcc` × 3seed | **complete** |
+| `noaug_q_gpu1` | 1 | 无增强纯 base 重跑：`cafe wmdd herding kcenter random` × 3seed | **complete** |
+| `ncfm_noaug_gpu1` | 1 | `ncfm_noaug` seed44 补跑 | **complete**（seed44=54.50） |
+| `ncfm_r42_gpu0` | 0 | `ncfm_noaug` seed42 重跑（重建后 pool） | **complete**（seed42=55.67） |
+| `ncfm_r43_gpu1` | 1 | `ncfm_noaug` seed43 重跑（重建后 pool） | **complete**（seed43=53.49） |
+| `noaug_abl_gpu0` | 0 | 无增强消融队列：`iid_noaug idm_noaug optical_noaug` × 3seed | **complete** |
+| `noaug_abl_gpu1` | 1 | 无增强消融队列：先重训 DANCE 无增强池，再 `dance capm datadam dsdm m3d idc dream`（均 noaug 配置）× 3seed | **complete** |
+| `ncfm_noaug_fix` | 1 | ncfm_noaug 兜底：等 noaug_abl_gpu1 结束后补齐缺失 seed | 已退出（无需补齐，全部 skip） |
+
+2026-08-24 无增强消融队列（增强系基线 + CAPM 关增强，3seed）：
+
+- 目的：给"增强贡献"提供对照——把默认开增强的方法用配置直接关增强跑 3seed
+  （蒸馏 `dsa: false` + 评测 `eval.augment_train: false`；IID 另关 `partition_augment`）。
+- 新增配置（`config/methods/`）：`idc_noaug / dream_noaug / m3d_noaug / idm_noaug /
+  iid_noaug / datadam_noaug / optical_noaug / dsdm_noaug / dance_noaug.yaml`
+  （各为同名默认配置的全量拷贝，仅翻转增强相关键）与
+  `capm_cifar10_ipc10_hdbscan_noaug.yaml`（canonical HDBSCAN greedy λ=1 配方的无增强版）。
+- `dance_noaug` 额外把 `pretrain.dir` 指向 `checkpoints/dance_noaug/CIFAR10`，
+  队列前置 `train_dance_models.py` 重训 20 个无增强 premodel（原 dance_official 池带
+  DiffAugment 训练，严格无增强必须重训）。
+- CAPM 无增强走 `run_capm.py --config ..._noaug.yaml --run-name {label}_seed{S} --seed {S} --amp`，
+  产物 `checkpoints/distill/{label}_seed{S}/syn_final.pt`；教师池/聚类/原型缓存与增强版共享
+  （缓存签名不含 dsa；init 缓存 `CIFAR10_init_ConvNet3IN_epoch200_hdbscan_v1.pt` 本次新建）。
+- 队列脚本 `scripts/run_noaug_ablation_queue.sh`（entry 形如 `method:label`，PARALLEL=2），
+  产物 `results_noaug/`（CAPM 在 checkpoints/distill/），eval JSON 落
+  `/root/autodl-tmp/CADM_logs/noaug_3seed/{label}_seed{S}_ConvNet3IN_eval.json`。
+- 代码审计结论（关增强的可行性）：dm/idc/dream/idm/iid/datadam/optical/dsdm/m3d/capm 均可由
+  配置干净关闭；dsa/dsac/cafe_dsa 为类属性硬编码（`use_dsa=True`，只能 strategy=none 恒等绕行）；
+  ncfm 反向（禁增强，dsa=true 直接报错）；wmdd/dc/dcc/cafe 默认即无增强。
+- 与官方论文口径偏差（审计发现，未改代码）：本地 NCFM 只有无增强形态但官方实际用
+  DiffAugment(color_crop_cutout)（`method/ncfm.py` 禁增强+配置注释"official"有误导性）；
+  本地 WMDD 无增强，官方恢复阶段有 RRC+flip+jitter；IDC/DREAM/DANCE 本地蒸馏用全 6 算子
+  DSA 策略而官方为 color_crop_cutout。
+
+2026-08-24 无增强基线重跑（纯 base 表）：
+
+- 用户要求飞书 `results` 表的 `maintable（无增强）` 工作表只收无数据增强/trick 的纯 base
+  方法，表头四列：`方法/base | 数据集 | IPC | 3seed聚合结果(mean±std)`；不记逐 seed
+  明细列，数据全部待重跑出来后填写，旧数据行已清空。
+- 新增 `dm_noaug`（注册于 `method/distribution_matching.py`，配置
+  `config/methods/dm_noaug.yaml`）：标准 DM 去掉全部增强（`dsa: false` +
+  `eval.augment_train: false`），与 `ncfm_noaug` 同属 noaug 兼容名。
+- 队列脚本 `scripts/run_noaug_baselines_queue.sh`（沿用 fixed 队列结构，PARALLEL=2），
+  产物落 `results_noaug/`、eval JSON 落 `/root/autodl-tmp/CADM_logs/noaug_3seed/`。
+- 结果（CIFAR-10 IPC10，3seed）：random 26.49±1.17 / herding 31.57±1.32 / kcenter
+  21.03±2.04 / dc 45.07±0.44 / dcc 48.35±0.94 / **dm_noaug 41.93±1.08**（带增强 dm
+  49.26，DiffAugment 值 +7.3）/ **cafe 45.65±0.27**（修复后实现，对齐官方 46.3，旧
+  39.92 作废）/ wmdd 23.58±1.20。已填飞书表。
+- `ncfm_noaug` pool 一致性事故：`ncfm_official` pool 于 2026-08-22 15:05–15:27 重建，
+  seed42/43（旧 pool，38.28/35.95）与 seed44（新 pool，54.50）不可聚合；旧 eval/artifact
+  已归档 `*.oldpool`，seed42/43 用当前 pool 重跑完成（55.67/53.49），**最终 54.55±1.09**，
+  飞书表已回填。注：重跑蒸馏产物曾误落 `results_ncfm_official/`（手动启动漏传
+  `paths.results_dir`），已移回 `results/ncfm_noaug/`。
+- 消融队列结果已全部出来并填入飞书表（共 20 行）：dance_noaug 51.57±0.07 /
+  m3d_noaug 51.59±0.66 / iid_noaug 44.43±0.20 / idm_noaug 43.86±0.49 / idc_noaug
+  42.97±0.15 / dream_noaug 43.22±0.10 / optical_noaug 42.27±0.50 / dsdm_noaug
+  40.65±0.48 / datadam_noaug 34.87±1.89 / capm_hdbscan_noaug 41.62±0.26。
+  要点：无增强下 ncfm(54.55) > m3d(51.59) ≈ dance(51.57) 居前三；CAPM 无增强版
+  41.62 与 dm_noaug 41.93 持平——CAPM 的增强版优势（50.66 vs 49.26）剥离增强后消失。
+- pytest 125 项全绿（含 `dm_noaug` 注册/配置覆盖）。
+- 代码改动（dm_noaug、队列脚本、测试）尚未 commit，待用户确认后 push。
+
+2026-08-26 混合批次清除（用户裁定：有效结果只留 capm_noaug 纯无增强臂 + capm 完整增强正式结果）：
+
+- 已删除：`results_noaug/`、`CADM_logs/noaug_3seed/`、`CADM_checkpoints/distill/
+  capm_cifar10_ipc10_hdbscan_noaug_seed{42,43,44}`、`CADM_checkpoints/dance_noaug/`、
+  `CADM_results/ncfm/`（空壳）、`results_ncfm_official/`（空壳）、`CADM_logs/
+  ncfm_official/` 内 2 个 ncfm_noaug eval json。
+- 已回滚代码痕迹：`dm_noaug`（method/distribution_matching.py）与 `ncfm_noaug`
+  （method/ncfm.py，含日志前缀改回 `[ncfm ...]`）注册删除；11 个
+  `config/methods/*_noaug.yaml`、`scripts/run_noaug_{baselines,ablation}_queue.sh`、
+  `docs/methods/ncfm_noaug.html` 删除；`scripts/gen_roadmap_docs.py` 去掉 ncfm_noaug
+  条目并重新生成 roadmap。
+- 上面 2026-08-24 两节的结果表仅作历史记录保留（其中 dance/m3d/ncfm 三行已于
+  2026-08-25 被裁定口径不纯作废）；飞书 `maintable（无增强）` 相应行已清除，
+  由 capm_noaug 纯口径结果（random/dm/m3d/capm 已完成，cafe/idm/iid/dance/ncfm
+  在 noaug_lane0/1 跑着）陆续回填。
+- pytest 回滚后需重新跑绿确认（见当次会话记录）。
+
 2026-08-19 缓存与利用率修复：HDBSCAN 原型缓存文件原按 seed 分文件（签名里 kmeans_seed=0 已统一），
 导致每 seed 重算 ~25min CPU 聚类、GPU 空转。已 cp seed42 缓存到 seed43/44 文件名（key 相同可直接命中），
 dsapool_hdbscan 配置的 cache_path 去掉 {seed}。蒸馏阶段单任务 GPU util 仅 12-33%、显存 ~2.6GB，

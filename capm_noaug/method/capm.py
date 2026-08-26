@@ -1,0 +1,1134 @@
+"""DM-first centroid/prototype-regularized dataset distillation (no augmentation).
+
+除蒸馏引擎 CAPMDistiller 外，本模块还承载 CAPM 的共享编排（init checkpoint /
+embedder pool / targets / 初始化 medoids），供 scripts/run_capm.py（DDP 入口）
+与注册适配器 CAPM（单进程，统一 registry）共用。
+
+本工程严格无数据增强：DM 与 NP 分支都直接作用于未变换的合成图；
+factor 分解参数化已整体移除，合成类就是每类 ipc 张可学习图像。
+"""
+
+import fcntl
+import json
+import os
+import time
+from contextlib import contextmanager
+from typing import Any, Dict, List, Tuple
+
+import torch
+import torch.distributed as dist
+from torch import nn
+
+from loss.capm import (
+    EmaTanhBalancer,
+    batched_greedy_prototype_loss,
+    prototype_matching_loss,
+)
+from model.embedder_pool import EmbedderPool, ViewKey
+from model.nets import get_net
+from registry import register_method
+from utils.capm_targets import precompute_targets
+from utils.evaluate import train_net
+from utils.profiling import nvtx_range
+from utils.tensorboard_logging import add_history_record, create_summary_writer
+
+from .base import BaseDistiller
+from .common import (
+    clamp_to_valid_range,
+    init_syn_from_real,
+    normalized_clamp_bounds,
+    real_batch_per_class,
+)
+
+
+def capm_effective_ipc(cfg: dict) -> int:
+    """Number of synthetic images represented by one CAPM artifact.
+
+    No factor decoding exists in this project, so the effective IPC is exactly
+    the configured ``ipc``.  Kept as a helper so cache-path templates share the
+    same formatting values as the original engineering.
+    """
+    return int(cfg["ipc"])
+
+
+def build_embedder_pool(
+    cfg: dict,
+    channel: int,
+    num_classes: int,
+    im_size: Tuple[int, int],
+    device: str,
+) -> EmbedderPool:
+    pool_cfg = cfg["pool"]
+    return EmbedderPool(
+        archs=pool_cfg["archs"],
+        checkpoint_epochs=pool_cfg["checkpoint_epochs"],
+        checkpoint_dir=pool_cfg["ckpt_dir"],
+        dataset_name=cfg["dataset"],
+        channel=channel,
+        num_classes=num_classes,
+        im_size=im_size,
+        device=device,
+    )
+
+
+class CAPMDistiller:
+    """Optimize synthetic images with DM plus a teacher-pool centroid term."""
+
+    def __init__(
+        self,
+        cfg: dict,
+        pool: EmbedderPool,
+        targets: Dict,
+        dataset,
+        channel: int,
+        num_classes: int,
+        im_size: Tuple[int, int],
+        device: str,
+        amp: bool = False,
+        distributed: bool | None = None,
+        rank: int = 0,
+        world_size: int = 1,
+        initialization_medoid_indices: torch.Tensor | None = None,
+        image_mean=None,
+        image_std=None,
+    ):
+        self.cfg = cfg
+        self.pool = pool
+        self.targets = targets
+        self.dataset = dataset
+        self.channel = int(channel)
+        self.num_classes = num_classes
+        self.im_size = tuple(im_size)
+        self.ipc = int(cfg["ipc"])
+        self.device = torch.device(device)
+        self.lambda_np = float(cfg["lambda_np"])
+        self.dm_model = str(
+            cfg.get("model", cfg.get("initialization", {}).get("target_arch", "ConvNet3IN"))
+        )
+        self.init_strategy = str(
+            cfg.get("init", "medoid" if "initialization" in cfg else "real")
+        )
+        self.image_momentum = float(cfg.get("image_momentum", 0.5))
+        self.optimizer_name = str(cfg.get("optimizer", "sgd")).lower()
+        self.loss_reduction = str(cfg.get("loss_reduction", "sum"))
+        if self.loss_reduction not in {"mean", "sum"}:
+            raise ValueError("loss_reduction must be 'mean' or 'sum'")
+        self.prototype_matching = str(cfg.get("prototype_matching", "greedy"))
+        if self.prototype_matching not in {"greedy", "nearest", "soft_ot", "random"}:
+            raise ValueError(
+                "prototype_matching must be 'greedy', 'nearest', 'soft_ot', or 'random'"
+            )
+        self.prototype_ot_epsilon = float(cfg.get("prototype_ot_epsilon", 0.5))
+        self.prototype_ot_iterations = int(cfg.get("prototype_ot_iterations", 50))
+        if self.prototype_matching == "soft_ot":
+            if self.prototype_ot_epsilon <= 0.0:
+                raise ValueError("prototype_ot_epsilon must be positive")
+            if self.prototype_ot_iterations <= 0:
+                raise ValueError("prototype_ot_iterations must be positive")
+        epoch_weighting_cfg = cfg.get("pool", {}).get("epoch_weighting", {})
+        self.epoch_weighting_mode = str(epoch_weighting_cfg.get("mode", "uniform"))
+        self.epoch_weighting_alpha = float(epoch_weighting_cfg.get("alpha", 0.0))
+        self.epoch_weighting_floor = float(epoch_weighting_cfg.get("floor", 0.0))
+        if self.epoch_weighting_mode not in {"uniform", "power"}:
+            raise ValueError("pool.epoch_weighting.mode must be 'uniform' or 'power'")
+        if self.epoch_weighting_mode == "uniform":
+            self.view_sampling_weights = None
+        else:
+            self.view_sampling_weights = pool.epoch_view_weights(
+                alpha=self.epoch_weighting_alpha,
+                floor=self.epoch_weighting_floor,
+            )
+        np_balance_cfg = cfg.get("np_balance", {})
+        self.np_balance_enabled = bool(np_balance_cfg.get("enabled", False))
+        self.np_balance_mode = str(np_balance_cfg.get("mode", "ema_tanh"))
+        self.np_ema_decay = float(np_balance_cfg.get("ema_decay", 0.99))
+        self.np_cap_multiplier = float(np_balance_cfg.get("cap_multiplier", 3.0))
+        self.np_balance_eps = float(np_balance_cfg.get("eps", 1e-8))
+        if self.np_balance_enabled and self.np_balance_mode != "ema_tanh":
+            raise ValueError("np_balance.mode must be 'ema_tanh'")
+        if not 0.0 <= self.np_ema_decay < 1.0:
+            raise ValueError("np_balance.ema_decay must be in [0, 1)")
+        if self.np_cap_multiplier <= 0.0:
+            raise ValueError("np_balance.cap_multiplier must be positive")
+        self.balancer = EmaTanhBalancer(
+            num_classes,
+            enabled=self.np_balance_enabled,
+            decay=self.np_ema_decay,
+            cap_multiplier=self.np_cap_multiplier,
+            eps=self.np_balance_eps,
+        )
+        self.iterations = int(cfg["distill"]["iterations"])
+        self.log_interval = int(cfg["distill"]["log_interval"])
+        self.save_interval = int(cfg["distill"]["save_interval"])
+        self.batch_real_per_class = int(
+            cfg["distill"].get("batch_real_per_class", self.ipc)
+        )
+        seed = int(cfg["seed"])
+        self.dm_generator = torch.Generator().manual_seed(seed)
+        self.view_generator = torch.Generator().manual_seed(seed)
+        self.net_generator = torch.Generator().manual_seed(seed)
+        # Dedicated stream for random prototype assignment so the view/DM
+        # streams stay identical to the greedy/nearest runs at the same seed.
+        self.assignment_generator = torch.Generator().manual_seed(seed + 7919)
+        dist_ready = dist.is_available() and dist.is_initialized()
+        self.distributed = dist_ready if distributed is None else bool(distributed)
+        if self.distributed and not dist_ready:
+            raise RuntimeError("distributed=True requires an initialized process group")
+        self.rank = dist.get_rank() if self.distributed else int(rank)
+        self.world_size = dist.get_world_size() if self.distributed else int(world_size)
+        self.amp_enabled = bool(amp and self.device.type == "cuda")
+        self.initialization_medoid_indices = initialization_medoid_indices
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            image_mean, image_std, self.device
+        )
+
+        self.labels = torch.arange(num_classes).repeat_interleave(self.ipc)
+        images = self._initialize_images(channel, im_size)
+        self.S_init = images.clone()
+        self.S = nn.Parameter(images.to(self.device))
+        self._target_cache: Dict = {}
+        if self.distributed:
+            dist.broadcast(self.S.data, src=0)
+        if self.optimizer_name == "sgd":
+            self.optimizer = torch.optim.SGD(
+                [self.S],
+                lr=float(cfg["distill"]["image_lr"]),
+                momentum=self.image_momentum,
+            )
+        elif self.optimizer_name == "adam":
+            self.optimizer = torch.optim.Adam(
+                [self.S],
+                lr=float(cfg["distill"]["image_lr"]),
+            )
+        else:
+            raise ValueError("optimizer must be 'sgd' or 'adam'")
+        self.scaler = torch.amp.GradScaler(
+            device="cuda",
+            init_scale=1.0,
+            enabled=self.amp_enabled,
+        )
+
+    def _initialization_view(self) -> ViewKey:
+        initialization = self.cfg["initialization"]
+        return self.pool.find_view(
+            initialization["target_arch"],
+            initialization["target_checkpoint_epoch"],
+        )
+
+    def _class_medoid_indices(self) -> List[torch.Tensor]:
+        """Per-class medoid index sequences of the initialization view.
+
+        Fixed-count clusterings (kmeans / recursive-bisect hdbscan) store a
+        [num_classes, K] tensor; hdbscan_natural stores a variable-length list
+        with one tensor per class.  Both are normalized to a list of 1-D long
+        tensors of dataset indices.
+        """
+        if self.initialization_medoid_indices is not None:
+            indices = self.initialization_medoid_indices
+        else:
+            indices = self.targets["views"][self._initialization_view()]["medoid_indices"]
+        if torch.is_tensor(indices):
+            return [indices[class_idx] for class_idx in range(indices.shape[0])]
+        if isinstance(indices, (list, tuple)):
+            return [
+                torch.as_tensor(class_indices, dtype=torch.long)
+                for class_indices in indices
+            ]
+        raise ValueError(
+            "initialization medoid indices must be a tensor or a per-class list"
+        )
+
+    def _initialize_images(
+        self,
+        channel: int,
+        im_size: Tuple[int, int],
+    ) -> torch.Tensor:
+        if self.init_strategy not in {"medoid", "cluster"}:
+            images, labels = init_syn_from_real(
+                self.dataset,
+                self.num_classes,
+                self.ipc,
+                channel,
+                im_size,
+                generator=self.dm_generator,
+                init=self.init_strategy,
+            )
+            self.labels = labels
+            return images
+        medoids = self._class_medoid_indices()
+        if self.init_strategy == "medoid" and len({int(m.numel()) for m in medoids}) != 1:
+            raise ValueError(
+                "medoid initialization requires a fixed number of prototypes "
+                "per class; hdbscan_natural produces variable-length medoid "
+                "lists, use init=real or init=cluster instead"
+            )
+        images = torch.empty(self.num_classes * self.ipc, channel, *im_size)
+        for class_idx in range(self.num_classes):
+            class_medoids = medoids[class_idx]
+            if class_medoids.numel() == 0:
+                raise ValueError(
+                    f"class {class_idx} has no cluster centers to initialize from"
+                )
+            if self.init_strategy == "cluster":
+                # Cluster-center initialization: sample IPC centers uniformly
+                # WITH replacement.  When IPC > #centers repeats are
+                # inevitable; when IPC < #centers repeats are still allowed.
+                picks = torch.randint(
+                    class_medoids.numel(), (self.ipc,), generator=self.dm_generator
+                )
+                chosen = class_medoids[picks]
+            else:
+                chosen = class_medoids[: self.ipc]
+            for prototype_idx in range(self.ipc):
+                dataset_idx = int(chosen[prototype_idx])
+                images[class_idx * self.ipc + prototype_idx] = self.dataset[dataset_idx][0]
+        return images
+
+    def _target(self, view: ViewKey, class_idx: int) -> Dict[str, torch.Tensor]:
+        # 目标在每类每步都会被用到；把 H2D 拷贝结果按 (view, class) 缓存，
+        # 避免 20000 步里反复搬运同一批 prototype/mean/std 张量（数值不变）。
+        key = (view, int(class_idx))
+        staged = self._target_cache.get(key)
+        if staged is not None:
+            return staged
+        target = self.targets["views"][view]
+        prototypes = target["prototypes"][class_idx].to(self.device)
+        prototype_weights = target.get("prototype_weights")
+        if prototype_weights is None:
+            # Backward-compatible fallback for hand-built unit-test targets;
+            # production caches use the cluster masses from precompute_targets.
+            prototype_weights = torch.ones(
+                prototypes.shape[0],
+                dtype=prototypes.dtype,
+                device=self.device,
+            )
+        else:
+            prototype_weights = prototype_weights[class_idx].to(self.device)
+        staged = {
+            "feature_mean": target["feature_mean"].to(self.device),
+            "feature_std": target["feature_std"].to(self.device),
+            "class_mean": target["class_means"][class_idx].to(self.device),
+            "prototypes": prototypes,
+            "prototype_weights": prototype_weights,
+        }
+        self._target_cache[key] = staged
+        return staged
+
+    def _new_dm_network(self) -> nn.Module:
+        seed = int(torch.randint(0, 2**31 - 1, (), generator=self.net_generator))
+        devices = []
+        if self.device.type == "cuda":
+            devices = [self.device.index if self.device.index is not None else torch.cuda.current_device()]
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(seed)
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed_all(seed)
+            net = get_net(
+                self.dm_model,
+                self.channel,
+                self.num_classes,
+                self.im_size,
+            ).to(self.device).eval()
+        net.requires_grad_(False)
+        return net
+
+    def _class_images(self, class_idx: int) -> torch.Tensor:
+        """One learnable class block: the synthetic images themselves."""
+        start = class_idx * self.ipc
+        return self.S[start : start + self.ipc]
+
+    @staticmethod
+    def _dm_feature_loss(
+        real_features: torch.Tensor,
+        synthetic_features: torch.Tensor,
+    ) -> torch.Tensor:
+        return (real_features.mean(dim=0) - synthetic_features.mean(dim=0)).pow(2).sum()
+
+    def _dm_class_loss(
+        self,
+        net: nn.Module,
+        class_idx: int,
+        real_images: torch.Tensor,
+    ) -> torch.Tensor:
+        synthetic_images = self._class_images(class_idx)
+        real_features = self.pool.forward_embed(net, real_images.to(self.device)).detach()
+        synthetic_features = self.pool.forward_embed(net, synthetic_images)
+        return self._dm_feature_loss(real_features, synthetic_features)
+
+    def _dm_losses_batched(
+        self,
+        net: nn.Module,
+        owned_classes: List[int],
+        real_by_class: Dict[int, torch.Tensor],
+    ) -> torch.Tensor:
+        """各类 DM loss（[len(owned_classes)]），真实/合成两路前向各合并为一次。
+
+        前向在拼接后的大 batch 上跑一次，逐类损失在对应特征切片上用不变的
+        ``_dm_feature_loss`` 计算——与逐类循环的唯一差异是卷积/矩阵核在
+        不同 batch 形状下的浮点重结合误差。
+        """
+        real_batches: List[torch.Tensor] = []
+        syn_batches: List[torch.Tensor] = []
+        for class_idx in owned_classes:
+            real_batches.append(real_by_class[class_idx].to(self.device))
+            syn_batches.append(self._class_images(class_idx))
+        real_features = self.pool.forward_embed(net, torch.cat(real_batches)).detach()
+        synthetic_features = self.pool.forward_embed(net, torch.cat(syn_batches))
+        batch_real = int(real_batches[0].shape[0])
+        losses = [
+            self._dm_feature_loss(
+                real_features[i * batch_real:(i + 1) * batch_real],
+                synthetic_features[i * self.ipc : (i + 1) * self.ipc],
+            )
+            for i in range(len(owned_classes))
+        ]
+        return torch.stack(losses)
+
+    def _centroid_class_features(
+        self,
+        view: ViewKey,
+        class_idx: int,
+    ) -> torch.Tensor:
+        """合成图在该 view 下归一化后的特征（不含匹配损失）。"""
+        target = self._target(view, class_idx)
+        features = self.pool.forward_embed(self.pool.get(view), self._class_images(class_idx))
+        # Normalize in this view's fixed real-data coordinate system.
+        return (features - target["feature_mean"]) / target["feature_std"]
+
+    def _centroid_class_loss(
+        self,
+        view: ViewKey,
+        class_idx: int,
+    ) -> torch.Tensor:
+        target = self._target(view, class_idx)
+        features = self._centroid_class_features(view, class_idx)
+        return prototype_matching_loss(
+            self.prototype_matching,
+            features,
+            target["prototypes"],
+            prototype_weights=target["prototype_weights"],
+            generator=self.assignment_generator,
+            ot_epsilon=self.prototype_ot_epsilon,
+            ot_iterations=self.prototype_ot_iterations,
+        )
+
+    def _np_losses_greedy_batched(
+        self,
+        sampled_views: List[ViewKey],
+        owned_classes: List[int],
+    ) -> torch.Tensor:
+        """greedy 模式的各类 NP 损失（[len(owned_classes)]）。
+
+        前向仍逐类进行（各类采样到的 view 网络不同，无法合批）；跨类合并的
+        是 masked-argmin 选择循环——纯整数/索引操作，与逐类
+        greedy_prototype_loss 逐位一致，省掉每步 ipc×num_classes 量级的
+        小 kernel 发射。原型数逐类不一致（如 hdbscan_natural targets）时
+        回退逐类调用，行为与原实现相同。
+        """
+        features_list: List[torch.Tensor] = []
+        prototypes_list: List[torch.Tensor] = []
+        for class_idx in owned_classes:
+            view = sampled_views[class_idx]
+            features_list.append(self._centroid_class_features(view, class_idx))
+            prototypes_list.append(self._target(view, class_idx)["prototypes"])
+        num_items = int(features_list[0].shape[0])
+        uniform = all(
+            int(features.shape[0]) == num_items
+            and int(prototypes.shape[0]) == num_items
+            for features, prototypes in zip(features_list, prototypes_list)
+        )
+        if uniform:
+            return batched_greedy_prototype_loss(features_list, prototypes_list)
+        return torch.stack(
+            [
+                prototype_matching_loss(
+                    self.prototype_matching,
+                    features,
+                    prototypes,
+                    generator=self.assignment_generator,
+                )
+                for features, prototypes in zip(features_list, prototypes_list)
+            ]
+        )
+
+    @property
+    def is_rank0(self) -> bool:
+        return self.rank == 0
+
+    # Backward-compatible read views over the shared balancer state.
+    @property
+    def dm_ema(self) -> float:
+        return self.balancer.dm_ema
+
+    @property
+    def np_ema(self) -> float:
+        return self.balancer.np_ema
+
+    @property
+    def np_ema_steps(self) -> int:
+        return self.balancer.steps
+
+    def _owns_class(self, class_idx: int) -> bool:
+        return (not self.distributed) or (class_idx % self.world_size == self.rank)
+
+    def _backward(self, loss: torch.Tensor) -> None:
+        if self.scaler.is_enabled():
+            self.scaler.scale(loss).backward()
+        else:
+            loss.backward()
+
+    def _balanced_np_loss(self, raw_np_loss: torch.Tensor) -> torch.Tensor:
+        return self.balancer.apply(raw_np_loss)
+
+    def _update_np_ema(self, dm_total: float, np_total: float) -> None:
+        self.balancer.update(dm_total, np_total)
+
+    def _loss_normalizer(self) -> float:
+        return float(self.num_classes) if self.loss_reduction == "mean" else 1.0
+
+    def _sync_distributed_step(self, *totals: float) -> tuple[float, ...]:
+        if not self.distributed:
+            return tuple(totals)
+        if self.S.grad is None:
+            self.S.grad = torch.zeros_like(self.S)
+        dist.all_reduce(self.S.grad, op=dist.ReduceOp.SUM)
+        reduced = torch.tensor(totals, dtype=torch.float64, device=self.device)
+        dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+        return tuple(float(value) for value in reduced.tolist())
+
+    def _optimizer_step(self) -> None:
+        if self.scaler.is_enabled():
+            self.scaler.step(self.optimizer)
+            self.scaler.update()
+        else:
+            self.optimizer.step()
+        if self.image_min is not None and self.image_max is not None:
+            with torch.no_grad():
+                self.S.copy_(clamp_to_valid_range(self.S, self.image_min, self.image_max))
+
+    def expanded_artifact(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the evaluation artifact (synthetic images and class labels)."""
+        return self.S.detach().cpu(), self.labels.detach().cpu()
+
+    def save_syn(self, path: str, iteration: int) -> None:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        saved_images, saved_labels = self.expanded_artifact()
+        torch.save(
+            {
+                "images": saved_images,
+                "labels": saved_labels,
+                "iteration": iteration,
+                "config": self.cfg,
+                "base_ipc": self.ipc,
+            },
+            path,
+        )
+
+    def run(self, save_dir: str) -> tuple[str, List[dict]]:
+        os.makedirs(save_dir, exist_ok=True)
+        history: List[dict] = []
+        started = time.time()
+        writer = (
+            create_summary_writer(os.path.join(save_dir, "tensorboard"))
+            if self.is_rank0
+            else None
+        )
+        try:
+            for iteration in range(1, self.iterations + 1):
+                with nvtx_range("capm.dm_net_init"):
+                    dm_net = self._new_dm_network()
+                with nvtx_range("capm.real_batch"):
+                    real_by_class = real_batch_per_class(
+                        self.dataset,
+                        self.num_classes,
+                        self.batch_real_per_class,
+                        generator=self.dm_generator,
+                        device=self.device,
+                    )
+                with nvtx_range("capm.sample_views"):
+                    sampled_views = self.pool.sample_views(
+                        self.num_classes,
+                        self.view_generator,
+                        weights=self.view_sampling_weights,
+                    )
+                self.optimizer.zero_grad(set_to_none=True)
+                normalizer = self._loss_normalizer()
+                owned_classes = [
+                    class_idx
+                    for class_idx in range(self.num_classes)
+                    if self._owns_class(class_idx)
+                ]
+                if owned_classes:
+                    # DM：各类真实/合成批次拼成大 batch 一次前向，与逐类循环
+                    # 仅差卷积核在不同 batch 形状下的浮点重结合误差。
+                    with nvtx_range("capm.dm_loss"):
+                        dm_losses = self._dm_losses_batched(
+                            dm_net, owned_classes, real_by_class
+                        )
+                    # NP：各类采样到的 view 网络不同，前向仍逐类；greedy 模式下
+                    # 跨类共享 masked-argmin 选择循环（与逐类调用逐位一致）。
+                    # balancer.apply 逐元素作用，stack 后一次调用与逐类调用等价。
+                    with nvtx_range("capm.np_loss"):
+                        if self.prototype_matching == "greedy":
+                            np_raw = self._np_losses_greedy_batched(
+                                sampled_views, owned_classes
+                            )
+                        else:
+                            np_raw = torch.stack(
+                                [
+                                    self._centroid_class_loss(
+                                        sampled_views[class_idx],
+                                        class_idx,
+                                    )
+                                    for class_idx in owned_classes
+                                ]
+                            )
+                    np_balanced = self._balanced_np_loss(np_raw)
+                    # 单次反向：梯度与各 loss 逐一 backward 的累加仅差浮点重结合。
+                    with nvtx_range("capm.backward"):
+                        self._backward(
+                            (dm_losses.sum() + self.lambda_np * np_balanced.sum())
+                            / normalizer
+                        )
+                    # 每步一次 D2H 同步取总量（旧实现为每类 3 次 float()）。
+                    dm_total, np_raw_total, np_balanced_total = (
+                        torch.stack(
+                            [dm_losses.sum(), np_raw.sum(), np_balanced.sum()]
+                        )
+                        .detach()
+                        .double()
+                        .cpu()
+                        .tolist()
+                    )
+                else:
+                    # 该 rank 本轮不拥有任何类（distributed 边缘），仍需参与
+                    # all_reduce，反向一个零损失保持梯度张量存在。
+                    self._backward(self.S.sum() * 0.0)
+                    dm_total = 0.0
+                    np_raw_total = 0.0
+                    np_balanced_total = 0.0
+                with nvtx_range("capm.sync"):
+                    dm_total, np_raw_total, np_balanced_total = self._sync_distributed_step(
+                        dm_total,
+                        np_raw_total,
+                        np_balanced_total,
+                    )
+                with nvtx_range("capm.optimizer_step"):
+                    self._optimizer_step()
+                self._update_np_ema(dm_total, np_raw_total)
+
+                record = {
+                    "iter": iteration,
+                    "loss": (
+                        dm_total + self.lambda_np * np_balanced_total
+                    ) / normalizer,
+                    "l_dm": dm_total / normalizer,
+                    "l_np": np_balanced_total / normalizer,
+                    "l_np_raw": np_raw_total / normalizer,
+                    "l_centroid": np_balanced_total / normalizer,
+                    "l_centroid_raw": np_raw_total / normalizer,
+                    "views": [self.pool.view_name(view) for view in sampled_views],
+                }
+                if self.np_balance_enabled:
+                    record.update(
+                        {
+                            "np_balance_dm_ema": self.dm_ema,
+                            "np_balance_np_ema": self.np_ema,
+                        }
+                    )
+                if self.is_rank0:
+                    history.append(record)
+                    add_history_record(writer, record, prefix="capm")
+                if self.is_rank0 and (iteration == 1 or iteration % self.log_interval == 0):
+                    print(
+                        f"[capm {iteration}/{self.iterations}] "
+                        f"loss={record['loss']:.4f} "
+                        f"l_dm={record['l_dm']:.4f} "
+                        f"l_np={record['l_np']:.4f}"
+                    )
+                    if self.np_balance_enabled:
+                        print(
+                            f"[capm] l_np_raw={record['l_np_raw']:.4f} "
+                            f"dm_ema={self.dm_ema:.4f} np_ema={self.np_ema:.4f}"
+                        )
+                    if writer is not None:
+                        writer.flush()
+                if self.is_rank0 and iteration % self.save_interval == 0:
+                    self.save_syn(os.path.join(save_dir, f"syn_iter{iteration}.pt"), iteration)
+
+            final_path = os.path.join(save_dir, "syn_final.pt")
+            if self.is_rank0:
+                self.save_syn(final_path, self.iterations)
+                with open(os.path.join(save_dir, "history.json"), "w", encoding="utf-8") as file:
+                    json.dump(history, file, ensure_ascii=False, indent=1)
+                print(f"[capm] complete, seconds={time.time() - started:.1f}, path={final_path}")
+            if self.distributed:
+                dist.barrier()
+            return final_path, history
+        finally:
+            if writer is not None:
+                writer.flush()
+                writer.close()
+
+
+# ---------------------------------------------------------------------------
+# 共享编排：init checkpoint → embedder pool → targets 预计算 → 初始化 medoids。
+# 逻辑自 scripts/run_capm.py 原样迁入，供其（DDP 入口）与注册适配器 CAPM
+# （单进程）共用；唯一行为修正是 initialization.ckpt_dir / cache_path 为 None
+# 时显式回退 pool.ckpt_dir / 默认缓存路径（配合 config/methods/capm.yaml 的
+# null 默认值——此前靠 .get(key, default) 缺键回退，键存在但为 None 时会崩）。
+# ---------------------------------------------------------------------------
+
+
+def precompute_targets_rank0_first(
+    *,
+    distributed: bool,
+    rank: int,
+    pool,
+    dataset,
+    num_classes: int,
+    ipc: int,
+    batch_size: int,
+    kmeans_iterations: int,
+    seed: int,
+    cache_path: str,
+    dataset_name: str,
+    cache_extra: dict | None = None,
+    cluster_method: str = "kmeans",
+    hdbscan_min_cluster_size: int = 25,
+    hdbscan_min_samples: int = 5,
+):
+    if not distributed:
+        return precompute_targets(
+            pool,
+            dataset,
+            num_classes,
+            ipc,
+            batch_size,
+            kmeans_iterations,
+            seed,
+            cache_path,
+            dataset_name,
+            cache_extra=cache_extra,
+            cluster_method=cluster_method,
+            hdbscan_min_cluster_size=hdbscan_min_cluster_size,
+            hdbscan_min_samples=hdbscan_min_samples,
+        )
+
+    if rank == 0:
+        targets = precompute_targets(
+            pool,
+            dataset,
+            num_classes,
+            ipc,
+            batch_size,
+            kmeans_iterations,
+            seed,
+            cache_path,
+            dataset_name,
+            cache_extra=cache_extra,
+            cluster_method=cluster_method,
+            hdbscan_min_cluster_size=hdbscan_min_cluster_size,
+            hdbscan_min_samples=hdbscan_min_samples,
+        )
+        dist.barrier()
+    else:
+        dist.barrier()
+        targets = precompute_targets(
+            pool,
+            dataset,
+            num_classes,
+            ipc,
+            batch_size,
+            kmeans_iterations,
+            seed,
+            cache_path,
+            dataset_name,
+            cache_extra=cache_extra,
+            cluster_method=cluster_method,
+            hdbscan_min_cluster_size=hdbscan_min_cluster_size,
+            hdbscan_min_samples=hdbscan_min_samples,
+        )
+    dist.barrier()
+    return targets
+
+
+def _real_checkpoint_dir(path: str) -> str:
+    return os.path.realpath(os.path.abspath(path))
+
+
+def _initialization_uses_pool_checkpoint_dir(cfg: dict) -> bool:
+    initialization = cfg["initialization"]
+    init_dir = initialization.get("ckpt_dir") or cfg["pool"]["ckpt_dir"]
+    return _real_checkpoint_dir(init_dir) == _real_checkpoint_dir(cfg["pool"]["ckpt_dir"])
+
+
+def _initialization_target_in_pool_config(cfg: dict) -> bool:
+    initialization = cfg["initialization"]
+    return (
+        _initialization_uses_pool_checkpoint_dir(cfg)
+        and initialization["target_arch"] in cfg["pool"]["archs"]
+        and int(initialization["target_checkpoint_epoch"]) in {
+            int(epoch) for epoch in cfg["pool"]["checkpoint_epochs"]
+        }
+    )
+
+
+def _target_view_in_pool(cfg: dict, pool) -> bool:
+    initialization = cfg["initialization"]
+    if not _initialization_uses_pool_checkpoint_dir(cfg):
+        return False
+    try:
+        pool.find_view(
+            initialization["target_arch"],
+            initialization["target_checkpoint_epoch"],
+        )
+    except ValueError:
+        return False
+    return True
+
+
+def _initialization_cache_path(cfg: dict) -> str:
+    initialization = cfg["initialization"]
+    template = initialization.get("cache_path")
+    values = {
+        "dataset": cfg["dataset"],
+        "ipc": int(cfg["ipc"]),
+        "base_ipc": int(cfg["ipc"]),
+        "effective_ipc": capm_effective_ipc(cfg),
+        "seed": int(cfg["seed"]),
+        "target_arch": initialization["target_arch"],
+        "target_checkpoint_epoch": int(initialization["target_checkpoint_epoch"]),
+    }
+    if template:
+        return template.format(**values)
+    return os.path.join(
+        cfg["paths"]["checkpoint_dir"],
+        "cache",
+        (
+            "{dataset}_init_{target_arch}_epoch"
+            "{target_checkpoint_epoch}_ipc{ipc}.pt"
+        ).format(**values),
+    )
+
+
+def _target_checkpoint_dir(cfg: dict) -> str:
+    initialization = cfg["initialization"]
+    return os.path.join(
+        initialization.get("ckpt_dir") or cfg["pool"]["ckpt_dir"],
+        cfg["dataset"],
+    )
+
+
+def _target_checkpoint_path(cfg: dict) -> str:
+    initialization = cfg["initialization"]
+    return os.path.join(
+        _target_checkpoint_dir(cfg),
+        f"{initialization['target_arch']}_epoch"
+        f"{int(initialization['target_checkpoint_epoch'])}.pt",
+    )
+
+
+def _target_snapshot_epochs(cfg: dict) -> dict[int, int]:
+    initialization = cfg["initialization"]
+    target_epoch = int(initialization["target_checkpoint_epoch"])
+    configured = initialization.get("checkpoint_epochs", cfg["pool"]["checkpoint_epochs"])
+    epochs = {int(epoch) for epoch in configured if int(epoch) <= target_epoch}
+    epochs.add(target_epoch)
+    return {epoch: epoch for epoch in sorted(epochs)}
+
+
+def ensure_initialization_checkpoint(
+    *,
+    cfg: dict,
+    train_set,
+    test_set,
+    channel: int,
+    num_classes: int,
+    im_size,
+    device: torch.device,
+    distributed: bool,
+    rank: int,
+):
+    """Make the target-architecture checkpoint available before CAPM initializes."""
+    initialization = cfg["initialization"]
+    target_arch = initialization["target_arch"]
+    target_epoch = int(initialization["target_checkpoint_epoch"])
+    if _initialization_target_in_pool_config(cfg):
+        if rank == 0:
+            print(
+                "[capm] initialize from matching pool checkpoint: "
+                f"{target_arch}_epoch{target_epoch}"
+            )
+        return
+
+    target_path = _target_checkpoint_path(cfg)
+    if rank == 0 and not os.path.exists(target_path):
+        tcfg = cfg["embedder_train"]
+        snapshot_epochs = _target_snapshot_epochs(cfg)
+        train_epochs = max(snapshot_epochs)
+        ckpt_dir = _target_checkpoint_dir(cfg)
+        os.makedirs(ckpt_dir, exist_ok=True)
+        print(
+            "[capm] target initialization checkpoint missing; training first: "
+            f"{target_arch}_epoch{target_epoch} -> {target_path}"
+        )
+        print(
+            "[capm] target checkpoint source="
+            f"{initialization.get('ckpt_dir') or cfg['pool']['ckpt_dir']}, "
+            f"snapshots={sorted(snapshot_epochs)}"
+        )
+        net = get_net(target_arch, channel, num_classes, im_size)
+        train_net(
+            net,
+            train_set,
+            test_set,
+            epochs=train_epochs,
+            batch_size=int(tcfg["batch_size"]),
+            lr=float(tcfg["lr"]),
+            momentum=float(tcfg["momentum"]),
+            weight_decay=float(tcfg["weight_decay"]),
+            nesterov=bool(tcfg["nesterov"]),
+            min_lr=float(tcfg["min_lr"]),
+            device=str(device),
+            print_freq=int(tcfg.get("print_freq", 100)),
+            snapshot_epochs=snapshot_epochs,
+            snapshot_dir=ckpt_dir,
+            snapshot_meta={
+                "arch": target_arch,
+                "role": "target_initialization",
+            },
+        )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    if distributed:
+        dist.barrier()
+    if not os.path.exists(target_path):
+        raise FileNotFoundError(f"target initialization checkpoint was not created: {target_path}")
+    if rank == 0:
+        print(f"[capm] target initialization checkpoint ready: {target_path}")
+
+
+def initialization_medoids(
+    *,
+    cfg: dict,
+    pool,
+    dataset,
+    channel: int,
+    num_classes: int,
+    im_size,
+    device: torch.device,
+    distributed: bool,
+    rank: int,
+    cache_extra: dict | None = None,
+):
+    if _target_view_in_pool(cfg, pool):
+        return None
+
+    initialization = cfg["initialization"]
+    target_arch = initialization["target_arch"]
+    target_epoch = int(initialization["target_checkpoint_epoch"])
+    ckpt_dir = initialization.get("ckpt_dir") or cfg["pool"]["ckpt_dir"]
+    if rank == 0:
+        print(
+            "[capm] initialization target uses separate checkpoint source: "
+            f"{target_arch}_epoch{target_epoch} from {ckpt_dir}"
+        )
+
+    init_pool = EmbedderPool(
+        archs=[target_arch],
+        checkpoint_epochs=[target_epoch],
+        checkpoint_dir=ckpt_dir,
+        dataset_name=cfg["dataset"],
+        channel=channel,
+        num_classes=num_classes,
+        im_size=im_size,
+        device=str(device),
+    )
+    init_targets = precompute_targets_rank0_first(
+        distributed=distributed,
+        rank=rank,
+        pool=init_pool,
+        dataset=dataset,
+        num_classes=num_classes,
+        # Initialization medoids seed the learnable images one-to-one.
+        ipc=int(cfg["ipc"]),
+        batch_size=int(cfg["precompute"]["batch_size"]),
+        kmeans_iterations=int(cfg["precompute"]["kmeans_iterations"]),
+        seed=int(cfg["seed"]),
+        cache_path=_initialization_cache_path(cfg),
+        dataset_name=cfg["dataset"],
+        cache_extra=cache_extra,
+        cluster_method=str(cfg["precompute"].get("cluster_method", "kmeans")),
+        hdbscan_min_cluster_size=int(cfg["precompute"].get("hdbscan_min_cluster_size", 25)),
+        hdbscan_min_samples=int(cfg["precompute"].get("hdbscan_min_samples", 5)),
+    )
+    medoids = init_targets["views"][(0, 0)]["medoid_indices"]
+    if torch.is_tensor(medoids):
+        medoids = medoids.clone()
+    else:
+        # hdbscan_natural: variable-length per-class medoid lists.
+        medoids = [class_medoids.clone() for class_medoids in medoids]
+    del init_targets
+    del init_pool
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return medoids
+
+
+def _format_cache_path(template: str, cfg: dict, extra: dict | None = None) -> str:
+    values = {
+        "dataset": cfg["dataset"],
+        "ipc": capm_effective_ipc(cfg),
+        "base_ipc": int(cfg["ipc"]),
+        "effective_ipc": capm_effective_ipc(cfg),
+        "seed": int(cfg["seed"]),
+    }
+    if extra:
+        values.update(extra)
+    return template.format(**values)
+
+
+@contextmanager
+def _file_lock(path: str):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    lock_path = path + ".lock"
+    with open(lock_path, "w", encoding="utf-8") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def _init_strategy(cfg: dict) -> str:
+    return str(cfg.get("init", "medoid" if "initialization" in cfg else "real"))
+
+
+def prepare_pool_and_targets(
+    cfg: dict,
+    dst_train,
+    dst_test,
+    *,
+    channel: int,
+    num_classes: int,
+    im_size: Tuple[int, int],
+    device: torch.device,
+    distributed: bool,
+    rank: int,
+) -> Tuple[EmbedderPool, Dict, Any]:
+    """CAPM 蒸馏前的共享编排，返回 (pool, targets, init_medoid_indices)。
+
+    run_capm.py（DDP）与注册适配器 CAPM（单进程）走同一条路径，保证两个入口
+    的 pool / targets / 初始化语义完全一致。
+    """
+    # normalization 缺省（None）与键缺失等价，统一记为 "default" 以稳定缓存签名。
+    cache_extra = {"normalization": cfg.get("normalization") or "default"}
+    if _init_strategy(cfg) in ("medoid", "cluster"):
+        with nvtx_range("capm.ensure_init_checkpoint"):
+            ensure_initialization_checkpoint(
+                cfg=cfg,
+                train_set=dst_train,
+                test_set=dst_test,
+                channel=channel,
+                num_classes=num_classes,
+                im_size=im_size,
+                device=device,
+                distributed=distributed,
+                rank=rank,
+            )
+
+    with nvtx_range("capm.build_embedder_pool"):
+        pool = build_embedder_pool(cfg, channel, num_classes, im_size, str(device))
+
+    precompute_cfg = cfg["precompute"]
+    target_cache_path = _format_cache_path(
+        precompute_cfg["cache_path"],
+        cfg,
+    )
+
+    # Targets are tied to the frozen pool and reused only when its cache key
+    # matches. Parallel CAPM jobs can share a seed, so guard cache creation.
+    with _file_lock(target_cache_path):
+        with nvtx_range("capm.precompute_targets"):
+            targets = precompute_targets_rank0_first(
+                distributed=distributed,
+                rank=rank,
+                pool=pool,
+                dataset=dst_train,
+                num_classes=num_classes,
+                ipc=int(cfg["ipc"]),
+                batch_size=int(precompute_cfg["batch_size"]),
+                kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
+                seed=int(cfg["seed"]),
+                cache_path=target_cache_path,
+                dataset_name=cfg["dataset"],
+                cache_extra=cache_extra,
+                cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
+                hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
+                hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
+            )
+    init_medoid_indices = None
+    if _init_strategy(cfg) in ("medoid", "cluster"):
+        with nvtx_range("capm.initialization_medoids"):
+            init_medoid_indices = initialization_medoids(
+                cfg=cfg,
+                pool=pool,
+                dataset=dst_train,
+                channel=channel,
+                num_classes=num_classes,
+                im_size=im_size,
+                device=device,
+                distributed=distributed,
+                rank=rank,
+                cache_extra=cache_extra,
+            )
+    return pool, targets, init_medoid_indices
+
+
+@register_method("capm", "distiller")
+class CAPM(BaseDistiller):
+    """统一 registry 的单进程 CAPM 入口；DDP / 生产长跑仍走 scripts/run_capm.py。
+
+    cfg 为合并校验后的配置（见 config/methods/capm.yaml）；dataset_info 由
+    入口脚本运行时注入。history.json / syn_final.pt 等引擎产物写入产物目录，
+    标准产物 artifact.pt / meta.json 由基类 run() 补齐。
+    """
+
+    def distill(self) -> Dict[str, Any]:
+        cfg = self.cfg
+        info = cfg["dataset_info"]
+        pool, targets, medoids = prepare_pool_and_targets(
+            cfg,
+            self.dst_train,
+            self.dst_test,
+            channel=info["channel"],
+            num_classes=info["num_classes"],
+            im_size=tuple(info["im_size"]),
+            device=torch.device(self.device),
+            distributed=False,
+            rank=0,
+        )
+        engine = CAPMDistiller(
+            cfg,
+            pool,
+            targets,
+            self.dst_train,
+            info["channel"],
+            info["num_classes"],
+            tuple(info["im_size"]),
+            self.device,
+            amp=False,
+            distributed=False,
+            rank=0,
+            world_size=1,
+            initialization_medoid_indices=medoids,
+            image_mean=info.get("mean"),
+            image_std=info.get("std"),
+        )
+        _, history = engine.run(str(self.out_dir))
+        images, labels = engine.expanded_artifact()
+        result: Dict[str, Any] = {"images": images, "labels": labels}
+        if history:
+            result["info"] = {"final_loss": history[-1]["loss"]}
+        return result

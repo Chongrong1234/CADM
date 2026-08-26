@@ -31,7 +31,7 @@ model/             网络定义与 embedder pool
 config/methods/    每方法一个 yaml；eval.repeats 统一为 1；capm.yaml 是 CAPM 严格合并默认全集
 scripts/           run_method.py（统一入口）、run_capm.py（CAPM DDP/生产入口）、队列与评测脚本
 tests/             pytest，106 项
-results/ results_v2/ results_np/ results_ncfm_official/   结果（多为符号链接或大产物）
+results/ results_v2/ results_np/   结果（多为符号链接或大产物）
 checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 ```
 

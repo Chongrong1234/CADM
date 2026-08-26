@@ -1,0 +1,86 @@
+# CAPM 方法默认配置：严格合并的默认全集（utils/config.py load_method_config）。
+#
+# 规则：每个默认值都必须等于引擎 method/capm.py 的 .get() 内建缺省，或生产配方
+# （capm_cifar10_ipc10*.yaml）的 canonical 值——省略键的配方合并后行为不得漂移。
+# 实验配方通过 --config 覆盖此处已声明的键；非法键/类型不匹配会直接报错。
+# 本工程严格无数据增强：配置全集不含任何增强/分解参数化键。
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: null  # 默认不归一化；生产配方显式用 dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet3IN  # DM 每步随机初始化的特征网络；引擎缺省回退 initialization.target_arch
+init: medoid  # real | random | noise | medoid | cluster；medoid/cluster 需要 initialization 节
+optimizer: sgd  # sgd | adam
+image_momentum: 0.5
+loss_reduction: sum  # sum | mean
+lambda_np: 1.0
+prototype_matching: greedy  # greedy | nearest | soft_ot | random
+prototype_ot_epsilon: 0.5
+prototype_ot_iterations: 50
+
+np_balance:
+  enabled: false
+  mode: ema_tanh
+  ema_decay: 0.99
+  cap_multiplier: 3.0
+  eps: 1.0e-8
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform  # uniform | power
+    alpha: 0.0
+    floor: 0.0
+
+initialization:
+  target_arch: ConvNet3IN
+  target_checkpoint_epoch: 200
+  ckpt_dir: null  # null = 回退 pool.ckpt_dir（与引擎 .get 缺省行为一致）
+  cache_path: null  # null = {paths.checkpoint_dir}/cache/{dataset}_init_..._ipc{ipc}.pt
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256  # 引擎缺省为 ipc；省略此键的配方须显式写清期望值
+  log_interval: 100
+  save_interval: 2000
+
+embedder_train:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  print_freq: 50
+  workers: 0
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  cluster_method: kmeans  # kmeans | hdbscan | hdbscan_natural
+  hdbscan_min_cluster_size: 25
+  hdbscan_min_samples: 5
+  cache_path: checkpoints/cache/{dataset}_prototypes_seed{seed}.pt
+
+paths:
+  results_dir: results
+  checkpoint_dir: checkpoints
+  log_dir: logs

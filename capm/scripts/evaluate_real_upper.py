@@ -36,6 +36,8 @@ def parse_args():
     p.add_argument("--epochs", type=int, default=None, help="覆盖 config eval.epochs（冒烟用）")
     p.add_argument("--json-path", default=None, help="评测 JSON 输出路径")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--amp", action="store_true",
+                   help="训练启用 bf16 autocast（仅 CUDA，默认关）")
     return p.parse_args()
 
 
@@ -97,6 +99,7 @@ def main():
                 augment_fn=augment_fn,
                 scheduler_type=str(ecfg.get("scheduler", "cosine")),
                 test_interval=int(args.epochs or ecfg["epochs"]),
+                amp=args.amp,
             ))
         repeat_details[arch] = repeat_accs
         accuracies[arch] = statistics.fmean(repeat_accs)

@@ -166,12 +166,7 @@ METHODS = [
          config="config/methods/ncfm.yaml",
          runner=".venv/bin/python scripts/run_method.py --method ncfm --config config/methods/ncfm.yaml",
          title="NCFM（Neural Characteristic Function Matching）", desc="官方 NCFM 蒸馏循环。需要 scripts/train_ncfm_pool.py / train_checkpoint_pool.py 预训 embedder（含 ConvNet_epoch20.pt）。",
-         result="3-seed 基线运行中（results_ncfm_official/）。", notes=[]),
-    dict(name="ncfm_noaug", family="latent", kind="distiller", impl="method/ncfm.py",
-         config="config/methods/ncfm_noaug.yaml",
-         runner=".venv/bin/python scripts/run_method.py --method ncfm_noaug --config config/methods/ncfm_noaug.yaml",
-         title="NCFM（无增强对照）", desc="蒸馏 dsa:false 且评测 augment_train:false 的 NCFM 对照（评测增强复用 config 的 dsa 开关，dsa=false 时 augment_train 必须为 false，否则 utils/evaluate.py 报错）。",
-         result="3-seed 运行中（ncfm_noaug_q_gpu0）。", notes=[]),
+         result="无增强纯口径由 capm_noaug 分支负责（见 capm_noaug/AGENTS.md）。", notes=[]),
 ]
 
 # ---------------------------------------------------------------------------

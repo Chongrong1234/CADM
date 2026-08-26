@@ -1,0 +1,151 @@
+"""Shared real-data batch, initialization, and pixel-clamp helpers."""
+
+from typing import Dict, Optional, Tuple
+
+import torch
+from torch import nn
+
+from model.embedder_pool import EmbedderPool
+from model.nets import get_net
+
+# 统一用 EmbedderPool.forward_embed（embedding_recorder 机制，保留输入梯度通路）
+forward_embed = EmbedderPool.forward_embed
+
+_REAL_CLASS_TENSOR_CACHE: Dict[tuple[int, str, int], list[torch.Tensor]] = {}
+_FULL_TENSOR_CACHE: Dict[tuple[int, str], torch.Tensor] = {}
+
+
+def fresh_net(name: str, channel: int, num_classes: int, im_size, device: str) -> nn.Module:
+    """构造一个随机初始化、参数冻结但保留输入梯度通路的网络（DM 每步采样用）。"""
+    net = get_net(name, channel, num_classes, im_size)
+    net.requires_grad_(False)   # 参数不参与优化
+    net.eval()                  # BN/Dropout 固定
+    return net.to(device)
+
+
+def full_train_tensor(dst_train, device=None) -> torch.Tensor:
+    """缓存整个变换后训练集 [N,C,H,W]（数据集顺序），避免逐张 __getitem__。
+
+    张量值与 ``torch.stack([dst_train[i][0] for i in range(N)])`` 位级一致
+    （见 dataset.extract_all_images）。按 (数据集, 设备) 缓存，进程内共享。
+    """
+    cache_device = str(torch.device(device)) if device is not None else "cpu"
+    key = (id(dst_train), cache_device)
+    cached = _FULL_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    from dataset import extract_all_images
+
+    images = extract_all_images(dst_train)
+    if device is not None:
+        images = images.to(device, non_blocking=True)
+    _FULL_TENSOR_CACHE[key] = images
+    return images
+
+
+def class_tensor_cache(dst_train, num_classes: int, device=None) -> list[torch.Tensor]:
+    cache_device = str(torch.device(device)) if device is not None else "cpu"
+    key = (id(dst_train), cache_device, num_classes)
+    cached = _REAL_CLASS_TENSOR_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    full = full_train_tensor(dst_train)
+    targets = torch.as_tensor(dst_train.targets)
+    class_tensors: list[torch.Tensor] = []
+    for c in range(num_classes):
+        idx = torch.nonzero(targets == c).flatten()
+        if len(idx) == 0:
+            raise ValueError(f"类别 {c} 在训练集中没有样本")
+        images = full.index_select(0, idx)
+        if device is not None:
+            images = images.to(device, non_blocking=True)
+        class_tensors.append(images)
+    _REAL_CLASS_TENSOR_CACHE[key] = class_tensors
+    return class_tensors
+
+
+def real_batch_per_class(
+    dst_train,
+    num_classes: int,
+    batch_size: int,
+    generator: Optional[torch.Generator] = None,
+    device=None,
+    use_cache: bool = True,
+) -> Dict[int, torch.Tensor]:
+    """每类采样 batch_size 张真实图（不足有放回），返回 {c: images[bs,C,H,W]}。"""
+    if use_cache:
+        class_tensors = class_tensor_cache(dst_train, num_classes, device=device)
+        out: Dict[int, torch.Tensor] = {}
+        for c, images in enumerate(class_tensors):
+            pick = torch.randint(images.shape[0], (batch_size,), generator=generator)
+            if images.device.type != "cpu":
+                pick = pick.to(images.device, non_blocking=True)
+            out[c] = images.index_select(0, pick)
+        return out
+
+    targets = torch.as_tensor(dst_train.targets)
+    out: Dict[int, torch.Tensor] = {}
+    for c in range(num_classes):
+        idx = torch.nonzero(targets == c).flatten()
+        if len(idx) == 0:
+            raise ValueError(f"类别 {c} 在训练集中没有样本")
+        pick = idx[torch.randint(len(idx), (batch_size,), generator=generator)]
+        out[c] = torch.stack([dst_train[int(i)][0] for i in pick])
+    return out
+
+
+def init_syn_from_real(dst_train, num_classes: int, ipc: int, channel: int, im_size,
+                       generator: Optional[torch.Generator] = None,
+                       init: str = "real",
+                       ) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Initialize synthetic images in normalized pixel space."""
+    if init not in {"real", "random", "noise"}:
+        raise ValueError(f"unsupported synthetic initialization: {init}")
+    targets = torch.as_tensor(dst_train.targets)
+    labels = torch.arange(num_classes).repeat_interleave(ipc)
+    if init == "noise":
+        return torch.randn(
+            num_classes * ipc,
+            channel,
+            *im_size,
+            generator=generator,
+        ), labels
+
+    # Preserve class labels when choosing real initialization images.
+    images = torch.empty(num_classes * ipc, channel, *im_size)
+    for c in range(num_classes):
+        idx = torch.nonzero(targets == c).flatten()
+        if len(idx) == 0:
+            raise ValueError(f"类别 {c} 在训练集中没有样本，无法初始化 S")
+        if len(idx) >= ipc:
+            chosen = idx[torch.randperm(len(idx), generator=generator)[:ipc]]
+        else:
+            chosen = idx[torch.randint(len(idx), (ipc,), generator=generator)]
+        for j, i in enumerate(chosen):
+            images[c * ipc + j] = dst_train[int(i)][0]
+    return images, labels
+
+
+def normalized_clamp_bounds(mean, std, device) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    """合法归一化像素区间 [(0-mean)/std, (1-mean)/std]，形状 [1,C,1,1] 可广播。
+
+    所有 image-parameterized 方法每步把合成图钳回该区间，防止梯度尖峰把像素
+    推到 inf 进而 NaN（seed 44 事故）。mean/std 缺省时返回 (None, None)，
+    clamp_to_valid_range 随之成为 no-op。
+    """
+    if mean is None or std is None:
+        return None, None
+    mean_t = torch.as_tensor(mean, dtype=torch.float32, device=device)
+    std_t = torch.as_tensor(std, dtype=torch.float32, device=device)
+    image_min = ((0.0 - mean_t) / std_t).view(1, -1, 1, 1)
+    image_max = ((1.0 - mean_t) / std_t).view(1, -1, 1, 1)
+    return image_min, image_max
+
+
+def clamp_to_valid_range(images: torch.Tensor, image_min, image_max) -> torch.Tensor:
+    """把 images 钳回 [image_min, image_max]；任一边界为 None 时原样返回。"""
+    if image_min is None or image_max is None:
+        return images
+    return torch.maximum(torch.minimum(images, image_max), image_min)

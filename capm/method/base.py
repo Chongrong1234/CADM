@@ -46,6 +46,16 @@ class BaseMethod(ABC):
         self.device = device
         self.out_dir: Path = Path()  # run() 开始后可用
 
+    def _autocast(self):
+        """蒸馏前向/损失的 bf16 autocast 上下文。
+
+        cfg["amp"]=True 且 CUDA 时启用（卷积/矩阵乘走 bf16 tensor core，
+        归约类 op 按 autocast 规则保持 fp32）；默认 cfg 无 amp 键时为 no-op，
+        数值与旧行为逐位一致。bf16 指数位宽同 fp32，无需 GradScaler。
+        """
+        enabled = bool(self.cfg.get("amp", False)) and torch.device(self.device).type == "cuda"
+        return torch.autocast("cuda", dtype=torch.bfloat16, enabled=enabled)
+
     @abstractmethod
     def distill(self) -> Dict[str, Any]:
         """执行方法主体，返回产物 dict（契约见模块 docstring）。"""

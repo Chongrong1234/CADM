@@ -90,8 +90,8 @@ Active experiments (2026-08-19):
 - `capm_dsapoolhdb_random_l{500,100,020}`: DSA-pool × HDBSCAN. COMPLETE: λ5 = 45.93±0.82 | λ1 = 48.93±0.94 | λ0.2 = 49.44±0.62. Readout: consistent with the two factors stacking — DSA pool hurts at moderate λ, HDBSCAN does not rescue it (vs official+HDBSCAN 50.51 at λ1, -1.58).
 
 Active experiments (2026-08-21):
-- `ncfm_noaug`: NCFM baseline with no augmentation anywhere (distill `dsa: false`, eval `augment_train: false`), seeds {42,43,44}, config `config/methods/ncfm_noaug.yaml` (registered in `method/ncfm.py`), logs `/root/autodl-tmp/CADM_logs/ncfm_noaug_3seed`, tmux `ncfm_noaug_q_gpu0`. Required training the missing `ConvNet_epoch20.pt` embedder checkpoint first (also unblocks the `ncfm` entry in the baseline sweep). RUNNING.
-- `capm_hdbnat_random_l{500,100,020}`: HDBSCAN-natural CAPM — single HDBSCAN call per class decides the cluster count (no forced IPC=10; measured 1-3 natural clusters per class in these embedding spaces), noise folded to nearest centroid, all-noise fallback = one whole-class cluster; synthetic→centroid assignment is uniform random with replacement, no per-centroid quota. Variable-length per-class prototype lists in the cache. Config `config/methods/capm_cifar10_ipc10_hdbscan_natural.yaml`, logs `/root/autodl-tmp/CADM_logs/hdbnat_3seed`, tmux `hdbnat_q_gpu1`, 3λ × 3seed. RUNNING.
+- `ncfm_noaug`: NCFM baseline with no augmentation anywhere (distill `dsa: false`, eval `augment_train: false`), seeds {42,43,44}, config `config/methods/ncfm_noaug.yaml` (registered in `method/ncfm.py`), logs `/root/autodl-tmp/CADM_logs/ncfm_noaug_3seed`, tmux `ncfm_noaug_q_gpu0`. Required training the missing `ConvNet_epoch20.pt` embedder checkpoint first (also unblocks the `ncfm` entry in the baseline sweep). COMPLETE: 54.55±1.09 (see 2026-08-24 no-augmentation sections below).
+- `capm_hdbnat_random_l{500,100,020}`: HDBSCAN-natural CAPM — single HDBSCAN call per class decides the cluster count (no forced IPC=10; measured 1-3 natural clusters per class in these embedding spaces), noise folded to nearest centroid, all-noise fallback = one whole-class cluster; synthetic→centroid assignment is uniform random with replacement, no per-centroid quota. Variable-length per-class prototype lists in the cache. Config `config/methods/capm_cifar10_ipc10_hdbscan_natural.yaml`, logs `/root/autodl-tmp/CADM_logs/hdbnat_3seed`, tmux `hdbnat_q_gpu1`, 3λ × 3seed. COMPLETE (results in the 2026-08-21 hdbnat table below).
 - IDM gap diagnosis (2026-08-21, no code change): local IDM 50.47±1.08 vs paper ~58.6 explained by missing official components — `--aug` tiled 4×16x16 init + number_sign_augment (4× effective samples), `--syn_ce --ce_weight 0.5` (accuracy-weighted synthetic CE term), and queue-net momentum/weight_decay (`--net_decay`). Local `method/idm.py` implements bare distribution matching only.
 
 Oracle diagnostic (superseded):
@@ -162,6 +162,66 @@ Gradient-matching family (dc/dsa/dcc/dsac) and dm land close to official; severa
 | `m3d` | 56.57 | 55.54 | 55.52 | 55.88 | 0.60 | 41.37±0.28 | 63.5±0.2 |
 
 Readout: the fixed herding/iid implementations now match their official numbers; m3d improved +14.5 but remains ~7.6 below paper. Still running: `cafe` (lane A seed42→43, lane B seed44), `idm` (same lane split), then `cafe_dsa` on GPU1 and `dsdm` (fixed_q_gpu0b, waits for fixed_q_gpu0).
+
+(2026-08-24) No-augmentation pure-baseline rerun (Feishu sheet `maintable（无增强）`, 4-col header: 方法/base | 数据集 | IPC | 3seed聚合结果）. All runs: distill `dsa: false` + eval `augment_train: false`, seeds {42,43,44}, script `scripts/run_noaug_baselines_queue.sh`, logs `/root/autodl-tmp/CADM_logs/noaug_3seed`, artifacts `results_noaug/`. New method `dm_noaug` registered (`method/distribution_matching.py`, config `config/methods/dm_noaug.yaml`) = standard DM with all augmentation removed.
+
+| Method | Seed 42 | Seed 43 | Seed 44 | Mean±Std | vs 带增强版/官方 |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `random` | 26.62 | 27.58 | 25.26 | 26.49±1.17 | 与旧值一致 |
+| `herding` | 33.01 | 30.43 | 31.26 | 31.57±1.32 | 官方 31.6±0.7，吻合 |
+| `kcenter` | 19.02 | 23.10 | 20.96 | 21.03±2.04 | 官方 14.7±0.7 本身异常 |
+| `dc` | 45.23 | 45.40 | 44.57 | 45.07±0.44 | 官方 44.9±0.5，吻合 |
+| `dcc` | 47.28 | 49.06 | 48.72 | 48.35±0.94 | 官方 49.4±0.5，-1.1 |
+| `dm_noaug` | 41.52 | 43.15 | 41.11 | **41.93±1.08** | 带 DiffAugment 的 dm=49.26±0.91 → 增强值 +7.3 |
+| `cafe` | 45.83 | 45.78 | 45.34 | **45.65±0.27** | 官方 46.3±0.6，吻合（修复后代码，旧 39.92 作废） |
+| `wmdd` | 23.01 | 22.78 | 24.96 | 23.58±1.20 | — |
+| `ncfm_noaug` | 55.67 | 53.49 | 54.50 | **54.55±1.09** | 三个 seed 统一用重建后 pool；旧 pool 结果 38.28/35.95 已归档 `.oldpool` |
+
+(2026-08-24/25) 无增强消融队列（`scripts/run_noaug_ablation_queue.sh`，`results_noaug/`，同日志目录）补充全部主流基线的 noaug 变体，全部完成：
+
+| Method | Seed 42 | Seed 43 | Seed 44 | Mean±Std |
+| --- | ---: | ---: | ---: | ---: |
+| `dance_noaug` | 51.65 | 51.52 | 51.54 | 51.57±0.07 |
+| `m3d_noaug` | 51.82 | 50.84 | 52.10 | 51.59±0.66 |
+| `iid_noaug` | 44.27 | 44.37 | 44.65 | 44.43±0.20 |
+| `idm_noaug` | 44.42 | 43.52 | 43.64 | 43.86±0.49 |
+| `idc_noaug` | 43.12 | 42.83 | 42.97 | 42.97±0.15 |
+| `dream_noaug` | 43.24 | 43.11 | 43.31 | 43.22±0.10 |
+| `optical_noaug` | 42.33 | 42.73 | 41.74 | 42.27±0.50 |
+| `dsdm_noaug` | 41.17 | 40.23 | 40.55 | 40.65±0.48 |
+| `datadam_noaug` | 32.71 | 36.23 | 35.66 | 34.87±1.89 |
+| `capm_hdbscan_noaug`（greedy λ=1 无增强版） | 41.63 | 41.88 | 41.36 | 41.62±0.26 |
+
+- `dm_noaug` vs `dm`：DiffAugment 对 DM 贡献 +7.33（49.26 → 41.93），是 DM 基线里最大的单项 trick。
+- `cafe` 修复后实现首次完整 3seed：45.65±0.27，与官方 46.3±0.6 吻合（此前 39.92 的复现缺口已消除）。
+- `ncfm_noaug` 事故：`ncfm_official` pool 在 2026-08-22 15:05–15:27 被重建，seed42/43（此前完成）与 seed44（重建后）用了两套不同 pool，42.91±10.10 的聚合无效。seed42/43 已用当前 pool 重跑（tmux `ncfm_r42_gpu0` / `ncfm_r43_gpu1`），旧 eval/artifact 归档为 `*.oldpool`。重跑时产物误落 `results_ncfm_official/`（漏传 `paths.results_dir`），已移回 `results/ncfm_noaug/` 并补跑 eval，最终 54.55±1.09。
+- 无增强结论：dance_noaug(51.57)/m3d_noaug(51.59)/ncfm_noaug(54.55) 居前三；dm_noaug(41.93) 落在中下游；CAPM 无增强版 41.62 与 dm_noaug 持平——CAPM 相对 DM 的优势（50.66 vs 49.26）在剥掉增强后消失，说明 CAPM 的收益与增强 pipeline 强耦合。
+- 飞书表 20 行已全部填满（含 ncfm_noaug 54.55±1.09）。
+
+(2026-08-25) **口径更正（用户裁定，结果作废）**：上面三行 `dance_noaug`(51.57±0.07) /
+`m3d_noaug`(51.59±0.66) / `ncfm_noaug`(54.55±1.09) 的蒸馏配置仍含 IDC
+multi-formation（`init: mix` + `factor: 2` + decode，artifact 实为 400 张 = 40/类，
+eval 日志 `images=400` 确认），不属于"完全无增强"口径；`ncfm_noaug` 的评测实为
+SGD 1000ep step_half（非官方 adamw 2000ep + select_best）。三行结果作废，
+artifact 与 eval JSON/日志已全部删除（保留本记录）。严格口径的纯无增强实现与重跑在
+`/root/CADM/capm_noaug`（dance/m3d/ncfm：factor=1、init=real、artifact=100 张；
+ncfm 评测走官方 adamw 2000ep 协议；ncfm image_lr 0.001 已对照官方核实 =
+`lr_img 0.01 × lr_scale_adam 0.1`）。第 198 行"无增强结论"中 dance/m3d/ncfm
+居前三的排序随之作废；dm_noaug/cafe/idm_noaug/iid_noaug/capm_hdbscan_noaug
+五行与 capm_noaug 实现逐项核对一致，结果继续有效。
+
+(2026-08-26) **混合批次整体清除（用户裁定）**：有效结果只保留两类——`capm_noaug/`
+分支纯无增强产物与 capm 原有（完整增强）正式结果；capm 侧"配置关增强"混合批次
+全部痕迹已删除：`results_noaug/`、`CADM_logs/noaug_3seed/`、`CADM_checkpoints/
+distill/capm_cifar10_ipc10_hdbscan_noaug_seed{42,43,44}`、`CADM_checkpoints/
+dance_noaug/`（capm_noaug 使用自己的 `dance_official` 无增强池，不受影响）、
+`CADM_results/ncfm/` 与 `results_ncfm_official/` 空壳、`CADM_logs/ncfm_official/`
+内 2 个 ncfm_noaug eval json；代码侧回滚 `dm_noaug`/`ncfm_noaug` 注册
+（`method/distribution_matching.py`、`method/ncfm.py`）、删除 11 个
+`config/methods/*_noaug.yaml`、`scripts/run_noaug_{baselines,ablation}_queue.sh`、
+`docs/methods/ncfm_noaug.html` 及 roadmap 条目（已重新生成）。上方 2026-08-24/25
+两节表格数字仅作历史记录保留；飞书 `maintable（无增强）` 对应行已清除，改由
+capm_noaug 纯口径结果回填。
 
 Reference (fixed 10 prototypes/class, recursive-bisect HDBSCAN, random): λ5 = 44.10±1.01, λ1 = 50.51±0.48, λ02 = 50.30±0.37.
 Readout: natural cluster counts track the fixed-10 variant closely at the meaningful settings (λ1: -0.39; λ02: -0.19; λ5: -0.68 in the collapsed regime). Letting HDBSCAN pick the cluster count (mostly 1-3 per class per view) does not beat forcing exactly IPC prototypes.

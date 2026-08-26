@@ -27,6 +27,8 @@ def parse_args():
     p.add_argument("--seed", type=int, default=None, help="覆盖 config.seed")
     p.add_argument("--json-path", default=None, help="覆盖评测 JSON 输出路径")
     p.add_argument("--device", default="cuda")
+    p.add_argument("--amp", action="store_true",
+                   help="评测训练启用 bf16 autocast（仅 CUDA，默认关）")
     return p.parse_args()
 
 
@@ -64,7 +66,8 @@ def main():
         optimizer_type=str(ecfg.get("optimizer", "sgd")),
         adamw_lr=(float(ecfg["adamw_lr"]) if "adamw_lr" in ecfg else None),
         select_best=bool(ecfg.get("select_best", False)),
-        test_interval=(int(ecfg["test_interval"]) if "test_interval" in ecfg else None))
+        test_interval=(int(ecfg["test_interval"]) if "test_interval" in ecfg else None),
+        amp=args.amp)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ def parse_args():
     parser.add_argument("--np", dest="np_config", default=None,
                         help="optional NP regularizer config (config/np_*.yaml)")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--amp", action="store_true",
+                        help="蒸馏循环启用 bf16 autocast（仅 CUDA，默认关）")
     parser.add_argument("--profile", action="store_true",
                         help="开启 torch.profiler 算子级剖析（等价于 CAPM_PROFILE=1）")
     return parser.parse_args()
@@ -34,6 +36,8 @@ def parse_args():
 def main():
     args = parse_args()
     cfg = load_method_config(args.method, user_config=args.config, overrides=args.override)
+    if args.amp:
+        cfg["amp"] = True
     if args.np_config:
         from utils.config import load_np_config
 
