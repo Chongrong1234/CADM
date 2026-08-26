@@ -2,7 +2,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .venv/
+checkpoints
 checkpoints/
+logs
 logs/
+results
 results/
 test_runs/
