@@ -8,4 +8,6 @@ logs
 logs/
 results
 results/
+results_*/
+tmp_*/
 test_runs/

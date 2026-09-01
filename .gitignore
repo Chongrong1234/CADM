@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Virtual environments
+.venv/
+venv/
+
+# Local experiment artifacts (capm/ 与 capm_noaug/ 内部另有各自的 .gitignore)
+tmp_*/

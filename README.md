@@ -40,21 +40,35 @@ python scripts/evaluate_synthetic.py \
   --device cuda
 ```
 
-当前 CIFAR-10 真实验推荐使用 ResNet50 只做合成图初始化、6 架构池继续做
-CAPM 匹配的配方：
+当前 CIFAR-10 配方（checkpoint 池 + CAPM 蒸馏 + 评测）：
 
 ```bash
 cd capm
 
-bash scripts/launch_cifar10_capm_resnet50_init.sh
+python scripts/train_checkpoint_pool.py \
+  --config config/methods/capm_cifar10_ipc10.yaml \
+  --archs all \
+  --device cuda
 
-bash scripts/evaluate_cifar10_capm_split.sh
+python -m torch.distributed.run \
+  --nproc_per_node=2 \
+  --master_addr=127.0.0.1 \
+  --master_port=29571 \
+  scripts/run_capm.py \
+  --config config/methods/capm_cifar10_ipc10.yaml \
+  --device cuda \
+  --amp \
+  --distributed
+
+python scripts/evaluate_synthetic.py \
+  --config config/methods/capm_cifar10_ipc10.yaml \
+  --syn <distill 产物 syn_final.pt 路径> \
+  --archs ConvNet3IN \
+  --device cuda
 ```
 
-默认运行名为 `cifar10_ipc10_capm_6arch_resnet50init_seed42_amp_ddp2`。脚本会先校验
-6 架构 checkpoint 池和 `ResNet50_epoch200.pt`，然后再启动双卡 DDP。产物、日志和缓存
-默认写到 `/root/autodl-tmp/CADM_checkpoints`、`/root/autodl-tmp/CADM_logs` 和
-`/root/autodl-tmp/CADM_cache`，避免占用系统盘。
+产物、日志和缓存默认写到 `/root/autodl-tmp/CADM_checkpoints`、
+`/root/autodl-tmp/CADM_logs`，避免占用系统盘。
 
 快速本地调试只跑 10 次蒸馏，并画 loss 曲线：
 
