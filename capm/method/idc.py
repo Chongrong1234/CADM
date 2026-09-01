@@ -12,6 +12,7 @@ from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import class_tensor_cache, full_train_tensor, init_syn_from_real, real_batch_per_class
@@ -118,8 +119,8 @@ class MultiFormation:
 class IDCDistiller(BaseDistiller):
     """IDC with multi-formation decoding and its gradient-matching objective."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -245,9 +246,13 @@ class IDCDistiller(BaseDistiller):
                 self.device)
             labels = torch.arange(self.num_classes, device=self.device).repeat_interleave(count)
             optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(net(images), labels)
-            loss.backward()
-            optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                loss = F.cross_entropy(net(images), labels)
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            # 真实 batch 来自分流后的生成器（各 rank 不同），须跨 rank 平均梯度
+            # 才能让各 rank 的网络参数保持一致。
+            self._opt_step(optimizer)
 
     def _prepare_real_batches(self, net: nn.Module, iteration: int) -> None:
         del net, iteration
@@ -295,6 +300,10 @@ class IDCDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）；
+        # 唯一生成器同时驱动真实采样、增广与合成子采样，一并分流（decoder 与
+        # augment 持有同一对象引用，重设种子对它们同时生效）。
+        self._shard_generator(self.generator)
         fix_iter = int(self.cfg["network_reinit_interval"])
         if fix_iter <= 0:
             raise ValueError("IDC network_reinit_interval 必须为正数")
@@ -323,26 +332,28 @@ class IDCDistiller(BaseDistiller):
                     (real_images.shape[0],), class_idx, dtype=torch.long, device=self.device)
                 synthetic_images, synthetic_labels = self._sample_synthetic(
                     images, labels, class_idx)
-                real_images, synthetic_images = self._augment_pair(
-                    real_images, synthetic_images)
 
                 image_optimizer.zero_grad(set_to_none=True)
-                loss = self._gradient_match(
-                    net,
-                    real_images,
-                    real_labels,
-                    synthetic_images,
-                    synthetic_labels,
-                )
-                loss.backward()
-                image_optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real_images, synthetic_images = self._augment_pair(
+                        real_images, synthetic_images)
+                    loss = self._gradient_match(
+                        net,
+                        real_images,
+                        real_labels,
+                        synthetic_images,
+                        synthetic_labels,
+                    )
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
                 loss_sum += loss.detach()
 
             self._update_network_on_real(net, network_optimizer)
             expanded_ipc = int(self._sample_synthetic(images, labels, 0)[0].shape[0])
             loss_sums.append(loss_sum)
             history_meta.append((iteration, expanded_ipc))
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0):
                 print(
                     f"[idc {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss_sum) / self.num_classes:.4f} "
@@ -356,8 +367,9 @@ class IDCDistiller(BaseDistiller):
             for (iteration, expanded_ipc), loss_total in zip(history_meta, loss_totals)
         ]
         output_images, output_labels = self._expanded_artifact(images, labels)
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": output_images,
             "labels": output_labels,
@@ -378,8 +390,8 @@ class IDC(IDCDistiller):
 class DREAMDistiller(IDCDistiller):
     """DREAM replaces random real batches with K-means representatives."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         self._representative_indices = None
         self._representative_refreshes = 0
 

@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from model.nets import get_net
 from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official, sample_augment_token
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -137,8 +138,8 @@ class GradientMatchingDistiller(BaseDistiller):
     use_dsa = False
     collective_gradients = False
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -326,18 +327,20 @@ class GradientMatchingDistiller(BaseDistiller):
                 image_optimizer.zero_grad(set_to_none=True)
                 self._np_aug_syn = []
                 classwise = self._use_classwise_warmup(iteration, outer_idx + 1)
-                loss = (
-                    self._classwise_gradient_loss(net, images, labels, real_by_class)
-                    if classwise
-                    else self._collective_gradient_loss(net, images, labels, real_by_class)
-                )
-                # main_loss_value 仅 np_reg 开启时被 finish_step 消费。
-                main_loss_value = float(loss.detach()) if self.np_reg is not None else None
-                if self.np_reg is not None and self._np_aug_syn:
-                    aug_syn = torch.cat(self._np_aug_syn)
-                    loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
-                loss.backward()
-                image_optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    loss = (
+                        self._classwise_gradient_loss(net, images, labels, real_by_class)
+                        if classwise
+                        else self._collective_gradient_loss(net, images, labels, real_by_class)
+                    )
+                    # main_loss_value 仅 np_reg 开启时被 finish_step 消费。
+                    main_loss_value = float(loss.detach()) if self.np_reg is not None else None
+                    if self.np_reg is not None and self._np_aug_syn:
+                        aug_syn = torch.cat(self._np_aug_syn)
+                        loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
                 if self.np_reg is not None:
                     self.np_reg.finish_step(main_loss_value)
                 loss_acc += loss.detach()
@@ -349,7 +352,7 @@ class GradientMatchingDistiller(BaseDistiller):
 
             criterion_history_losses.append(loss_acc / outer_loop)
             criterion_modes.append(latest_mode)
-            if iteration == 1 or iteration % log_interval == 0:
+            if self._is_main and (iteration == 1 or iteration % log_interval == 0):
                 print(
                     f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss_acc) / outer_loop:.4f} mode={latest_mode} "
@@ -402,18 +405,20 @@ class GradientMatchingDistiller(BaseDistiller):
             image_optimizer.zero_grad(set_to_none=True)
             self._np_aug_syn = []
             classwise = self._use_classwise_warmup(iteration, inner_step)
-            loss = (
-                self._classwise_gradient_loss(net, images, labels, real_by_class)
-                if classwise
-                else self._collective_gradient_loss(net, images, labels, real_by_class)
-            )
-            # main_loss_value 仅 np_reg 开启时被 finish_step 消费。
-            main_loss_value = float(loss.detach()) if self.np_reg is not None else None
-            if self.np_reg is not None and self._np_aug_syn:
-                aug_syn = torch.cat(self._np_aug_syn)
-                loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
-            loss.backward()
-            image_optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                loss = (
+                    self._classwise_gradient_loss(net, images, labels, real_by_class)
+                    if classwise
+                    else self._collective_gradient_loss(net, images, labels, real_by_class)
+                )
+                # main_loss_value 仅 np_reg 开启时被 finish_step 消费。
+                main_loss_value = float(loss.detach()) if self.np_reg is not None else None
+                if self.np_reg is not None and self._np_aug_syn:
+                    aug_syn = torch.cat(self._np_aug_syn)
+                    loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(image_optimizer)
             if self.np_reg is not None:
                 self.np_reg.finish_step(main_loss_value)
             self._train_network_on_synthetic(net, net_optimizer, images, labels)
@@ -421,7 +426,7 @@ class GradientMatchingDistiller(BaseDistiller):
             # 延迟物化：每 iter 只保留 detach 的标量，收尾一次性 D2H。
             history_losses.append(loss.detach())
             history_modes.append("classwise" if classwise else "collective")
-            if iteration == 1 or iteration % log_interval == 0:
+            if self._is_main and (iteration == 1 or iteration % log_interval == 0):
                 print(
                     f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss.detach()):.4f} mode={history_modes[-1]}"
@@ -450,13 +455,16 @@ class GradientMatchingDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.cfg.get("image_momentum", 0.5)),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
         if bool(self.cfg.get("official_loop", False)):
             history = self._distill_official_loop(images, labels, image_optimizer)
         else:
             history = self._distill_legacy_loop(images, labels, image_optimizer)
 
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

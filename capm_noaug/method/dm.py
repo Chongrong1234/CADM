@@ -9,6 +9,7 @@ from torch import nn
 from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -19,8 +20,8 @@ class RandomFeatureDistiller(BaseDistiller):
 
     feature_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -96,6 +97,8 @@ class RandomFeatureDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.cfg.get("image_momentum", 0.5)),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
         history_losses: list[torch.Tensor] = []
         log_interval = int(self.dcfg["log_interval"])
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
@@ -108,14 +111,16 @@ class RandomFeatureDistiller(BaseDistiller):
                 device=self.device,
             )
             image_optimizer.zero_grad(set_to_none=True)
-            loss = self._distribution_loss(net, images, labels, real_by_class)
-            loss.backward()
-            image_optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                loss = self._distribution_loss(net, images, labels, real_by_class)
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(image_optimizer)
 
             # 延迟物化：每 iter 只保留 detach 的标量，收尾一次性 D2H，
             # 不再每 iter 为 history 做一次 GPU→CPU 同步。
             history_losses.append(loss.detach())
-            if iteration == 1 or iteration % log_interval == 0:
+            if self._is_main and (iteration == 1 or iteration % log_interval == 0):
                 print(f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                       f"loss={float(loss.detach()):.4f}")
 
@@ -125,8 +130,9 @@ class RandomFeatureDistiller(BaseDistiller):
             for iteration, value in enumerate(loss_values, start=1)
         ]
 
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

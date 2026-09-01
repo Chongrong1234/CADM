@@ -16,6 +16,7 @@ from torch import nn
 from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import (
@@ -103,8 +104,8 @@ class DANCEModelPool:
 class DANCE(BaseDistiller):
     """DANCE inner-class interval matching and inter-class calibration."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -146,13 +147,22 @@ class DANCE(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
+        # 模型对选择（premodel index/alpha 配对）要求各 rank 逐位一致：多 rank 时
+        # 改用独立的未分流生成器；单进程与 world_size=1 仍走原单生成器交错流，
+        # 数值与改动前逐位一致。
+        if self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            pair_generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        else:
+            pair_generator = self.generator
         # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
         # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
         history_meta = []
         inner_loss_sums = []
         calibration_loss_sums = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
-            interval_model, final_model, model_index, alpha = self.model_pool.sample(self.generator)
+            interval_model, final_model, model_index, alpha = self.model_pool.sample(pair_generator)
             real_by_class = real_batch_per_class(
                 self.dst_train,
                 self.num_classes,
@@ -162,32 +172,36 @@ class DANCE(BaseDistiller):
             )
             inner_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                real_images = real_by_class[class_idx].to(self.device)
-                # labels 按类有序（repeat_interleave），切片等价于布尔掩码但无
-                # nonzero 的隐式 D2H 同步。
-                synthetic_images = images[class_idx * self.ipc : (class_idx + 1) * self.ipc]
-                optimizer.zero_grad(set_to_none=True)
-                real_features = EmbedderPool.forward_embed(interval_model, real_images).detach()
-                synthetic_features = EmbedderPool.forward_embed(interval_model, synthetic_images)
-                loss = (
-                    real_features.mean(dim=0) - synthetic_features.mean(dim=0)
-                ).pow(2).sum()
-                loss.backward()
-                optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real_images = real_by_class[class_idx].to(self.device)
+                    # labels 按类有序（repeat_interleave），切片等价于布尔掩码但无
+                    # nonzero 的隐式 D2H 同步。
+                    synthetic_images = images[class_idx * self.ipc : (class_idx + 1) * self.ipc]
+                    optimizer.zero_grad(set_to_none=True)
+                    real_features = EmbedderPool.forward_embed(interval_model, real_images).detach()
+                    synthetic_features = EmbedderPool.forward_embed(interval_model, synthetic_images)
+                    loss = (
+                        real_features.mean(dim=0) - synthetic_features.mean(dim=0)
+                    ).pow(2).sum()
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(optimizer)
                 inner_loss_sum += loss.detach()
 
             calibration_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for _ in range(self.calibration_steps):
                 for class_idx in range(self.num_classes):
-                    synthetic_images = images[class_idx * self.ipc : (class_idx + 1) * self.ipc]
-                    synthetic_labels = labels[class_idx * self.ipc : (class_idx + 1) * self.ipc]
-                    optimizer.zero_grad(set_to_none=True)
-                    loss = F.cross_entropy(
-                        final_model(synthetic_images),
-                        synthetic_labels,
-                    )
-                    loss.backward()
-                    optimizer.step()
+                    with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                        synthetic_images = images[class_idx * self.ipc : (class_idx + 1) * self.ipc]
+                        synthetic_labels = labels[class_idx * self.ipc : (class_idx + 1) * self.ipc]
+                        optimizer.zero_grad(set_to_none=True)
+                        loss = F.cross_entropy(
+                            final_model(synthetic_images),
+                            synthetic_labels,
+                        )
+                    with nvtx_range(f"{self.method_name}.backward"):
+                        loss.backward()
+                    self._opt_step(optimizer)
                     calibration_loss_sum += loss.detach()
 
             if self.image_min is not None and self.image_max is not None:
@@ -199,7 +213,9 @@ class DANCE(BaseDistiller):
             inner_loss_sums.append(inner_loss_sum)
             calibration_loss_sums.append(calibration_loss_sum)
             history_meta.append((iteration, model_index, alpha))
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+            ):
                 inner_total, calibration_total = torch.stack(
                     [inner_loss_sum, calibration_loss_sum]).cpu().tolist()
                 print(
@@ -223,8 +239,9 @@ class DANCE(BaseDistiller):
             for (iteration, model_index, alpha), inner_total, calibration_total in zip(
                 history_meta, inner_totals, calibration_totals)
         ]
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

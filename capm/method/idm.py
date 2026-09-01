@@ -11,6 +11,7 @@ from model.embedder_pool import EmbedderPool
 from model.nets import get_net
 from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import full_train_tensor, init_syn_from_real, real_batch_per_class
@@ -20,8 +21,8 @@ from .gradient_matching import SiameseDiffAugment
 class IDMDistiller(BaseDistiller):
     """IDM's semi-trained model queue and multi-model distribution matching."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -29,6 +30,10 @@ class IDMDistiller(BaseDistiller):
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        # 真实数据采样/增广用的生成器：单进程下就是 self.generator 本身（数值逐位
+        # 不变）；DDP 下在 distill() 初始化完成后替换为按 rank 分流种子的专用
+        # 生成器。self.generator 保留给初始化与网络选择等须各 rank 一致的随机流。
+        self.data_generator = self.generator
         self.use_dsa = bool(self.cfg.get("dsa", True))
         self.diffaug_impl = str(self.cfg.get("diffaug_impl", "local"))
         self.syn_ce = bool(self.cfg.get("syn_ce", True))
@@ -53,7 +58,7 @@ class IDMDistiller(BaseDistiller):
                 real_images,
                 synthetic_images,
                 str(self.cfg["dsa_strategy"]),
-                self.generator,
+                self.data_generator,
                 params=self.official_aug_params,
             )
         if self.diffaug_impl != "local":
@@ -78,7 +83,7 @@ class IDMDistiller(BaseDistiller):
     def _random_real_batch(self, count: int) -> tuple[torch.Tensor, torch.Tensor]:
         if count <= 0:
             raise ValueError("IDM network_train_batch 必须为正数")
-        indices = torch.randperm(len(self.dst_train), generator=self.generator)[:count]
+        indices = torch.randperm(len(self.dst_train), generator=self.data_generator)[:count]
         full = full_train_tensor(self.dst_train, device=self.device)
         images = full.index_select(0, indices.to(self.device))
         labels = self.targets[indices].long()
@@ -140,6 +145,8 @@ class IDMDistiller(BaseDistiller):
         optimizers: List[torch.optim.Optimizer],
         meters: Optional[List[List[int]]] = None,
     ) -> None:
+        # 训练子集的选择须各 rank 逐位一致（下方 _opt_step 的集合通信序列按此
+        # 对齐），故用不分流的 self.generator。
         selected = torch.randperm(len(nets), generator=self.generator)[
             :min(int(self.cfg["train_networks"]), len(nets))
         ].tolist()
@@ -151,10 +158,13 @@ class IDMDistiller(BaseDistiller):
                 real_images, labels = self._random_real_batch(
                     int(self.cfg["network_train_batch"]))
                 optimizer.zero_grad(set_to_none=True)
-                logits = net(real_images)
-                loss = F.cross_entropy(logits, labels)
-                loss.backward()
-                optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    logits = net(real_images)
+                    loss = F.cross_entropy(logits, labels)
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                # 网络吃的是 rank 本地采样的真实 batch，梯度需跨 rank 平均。
+                self._opt_step(optimizer)
                 if meters is not None:
                     meters[index][0] += int(
                         (logits.detach().argmax(dim=1) == labels).sum())
@@ -210,6 +220,15 @@ class IDMDistiller(BaseDistiller):
             network_optimizers.append(optimizer)
             network_meters.append([0, 0])
 
+        # DDP：初始化完成后按 rank 分流真实数据采样与增广（专用生成器，rank>0 用
+        # 派生种子，rank0 种子与单进程相同）。self.generator 不分流——初始化、
+        # match/训练的网络选择等结构随机须各 rank 逐位一致，否则 _opt_step 的
+        # 集合通信序列会错位；拆分随机流只在 DDP 下进行，单进程数值逐位不变。
+        if self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            self.data_generator = torch.Generator().manual_seed(
+                self._shard_seed(int(self.cfg.get("seed", 0))))
+            self.augment.generator = self.data_generator
+
         # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
         # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
         loss_sums = []
@@ -217,6 +236,7 @@ class IDMDistiller(BaseDistiller):
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._refresh_network_pool(
                 iteration, networks, network_optimizers, network_meters)
+            # match 的网络子集同样须各 rank 逐位一致，用不分流的 self.generator。
             match_indices = torch.randperm(len(networks), generator=self.generator)[
                 :min(int(self.cfg["match_networks"]), len(networks))
             ].tolist()
@@ -226,25 +246,26 @@ class IDMDistiller(BaseDistiller):
                 self.dst_train,
                 self.num_classes,
                 int(self.dcfg["batch_real_per_class"]),
-                generator=self.generator,
+                generator=self.data_generator,
                 device=self.device,
             )
 
             loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                real_images = real_by_class[class_idx].to(self.device)
-                synthetic_images = images[labels == class_idx]
-                real_images, synthetic_images = self._augment_pair(
-                    real_images, synthetic_images)
-                real_images = self._easy_real_subset(
-                    matching_networks[0], real_images, class_idx)
-
                 image_optimizer.zero_grad(set_to_none=True)
-                loss = self._distribution_loss(
-                    matching_networks, matching_meters, real_images,
-                    synthetic_images, class_idx)
-                loss.backward()
-                image_optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real_images = real_by_class[class_idx].to(self.device)
+                    synthetic_images = images[labels == class_idx]
+                    real_images, synthetic_images = self._augment_pair(
+                        real_images, synthetic_images)
+                    real_images = self._easy_real_subset(
+                        matching_networks[0], real_images, class_idx)
+                    loss = self._distribution_loss(
+                        matching_networks, matching_meters, real_images,
+                        synthetic_images, class_idx)
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
                 loss_sum += loss.detach()
 
             self._update_networks(networks, network_optimizers, network_meters)
@@ -253,7 +274,9 @@ class IDMDistiller(BaseDistiller):
                        if meter_total > 0 else 0.0)
             loss_sums.append(loss_sum)
             history_meta.append((iteration, len(networks), net_acc))
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+            ):
                 print(
                     f"[idm {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss_sum) / self.num_classes:.4f} "
@@ -270,8 +293,9 @@ class IDMDistiller(BaseDistiller):
             }
             for (iteration, pool_size, net_acc), loss_total in zip(history_meta, loss_totals)
         ]
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

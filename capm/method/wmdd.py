@@ -10,6 +10,7 @@ from torch import nn
 
 from model.embedder_pool import EmbedderPool
 from registry import register_method
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import class_tensor_cache, init_syn_from_real
@@ -91,8 +92,8 @@ def wasserstein_barycenter(
 class WMDDDistiller(BaseDistiller):
     """Match a pretrained teacher's class barycenters and class-specific BN moments."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -260,6 +261,9 @@ class WMDDDistiller(BaseDistiller):
             if self.use_batchnorm_matching
             else None
         )
+        # DDP：蒸馏循环不再采样真实数据（barycenter / BN 目标已在 _precompute_targets
+        # 一次性算好），没有需要分流的真实数据采样流；self.generator 只用于目标计算与
+        # 合成数据初始化（都在循环之前完成），各 rank 必须逐位一致，故不分流。
         # 只进 history 的标量延迟物化：每 iteration 存 detach 张量，打印点单次同步，
         # 循环结束后一次性取回并重建 history（数值与原实现逐位一致）。
         loss_records = []
@@ -274,39 +278,41 @@ class WMDDDistiller(BaseDistiller):
                 barycenter_total = images.new_zeros(())
                 batchnorm_total = images.new_zeros(())
                 classification_total = images.new_zeros(())
-                for class_idx in range(self.num_classes):
-                    synthetic = images[labels == class_idx]
-                    synthetic_labels = torch.full(
-                        (synthetic.shape[0],),
-                        class_idx,
-                        dtype=torch.long,
-                        device=self.device,
-                    )
-                    if collector is not None:
-                        collector.clear()
-                    with self.teacher.embedding_recorder:
-                        logits = self.teacher(synthetic)
-                        features = self.teacher.embedding_recorder.embedding
-                    barycenter_loss = torch.linalg.vector_norm(
-                        features - barycenters[class_idx]
-                    )
-                    batchnorm_loss = images.new_zeros(())
-                    if self.use_batchnorm_matching:
-                        batchnorm_loss = self._batchnorm_loss(
-                            collector.values, batchnorm_targets[class_idx], images
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    for class_idx in range(self.num_classes):
+                        synthetic = images[labels == class_idx]
+                        synthetic_labels = torch.full(
+                            (synthetic.shape[0],),
+                            class_idx,
+                            dtype=torch.long,
+                            device=self.device,
                         )
-                    classification_loss = F.cross_entropy(logits, synthetic_labels)
-                    barycenter_total = barycenter_total + barycenter_loss
-                    batchnorm_total = batchnorm_total + batchnorm_loss
-                    classification_total = classification_total + classification_loss
-                    total = total + (
-                        float(self.cfg["barycenter_weight"]) * barycenter_loss
-                        + self.batchnorm_weight * batchnorm_loss
-                        + float(self.cfg["classification_weight"]) * classification_loss
-                    )
-                loss = total / self.num_classes
-                loss.backward()
-                image_optimizer.step()
+                        if collector is not None:
+                            collector.clear()
+                        with self.teacher.embedding_recorder:
+                            logits = self.teacher(synthetic)
+                            features = self.teacher.embedding_recorder.embedding
+                        barycenter_loss = torch.linalg.vector_norm(
+                            features - barycenters[class_idx]
+                        )
+                        batchnorm_loss = images.new_zeros(())
+                        if self.use_batchnorm_matching:
+                            batchnorm_loss = self._batchnorm_loss(
+                                collector.values, batchnorm_targets[class_idx], images
+                            )
+                        classification_loss = F.cross_entropy(logits, synthetic_labels)
+                        barycenter_total = barycenter_total + barycenter_loss
+                        batchnorm_total = batchnorm_total + batchnorm_loss
+                        classification_total = classification_total + classification_loss
+                        total = total + (
+                            float(self.cfg["barycenter_weight"]) * barycenter_loss
+                            + self.batchnorm_weight * batchnorm_loss
+                            + float(self.cfg["classification_weight"]) * classification_loss
+                        )
+                    loss = total / self.num_classes
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
 
                 loss_record = loss.detach()
                 barycenter_record = (barycenter_total / self.num_classes).detach()
@@ -316,7 +322,9 @@ class WMDDDistiller(BaseDistiller):
                 barycenter_records.append(barycenter_record)
                 batchnorm_records.append(batchnorm_record)
                 classification_records.append(classification_record)
-                if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+                if self._is_main and (
+                    iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+                ):
                     loss_value, barycenter_value, batchnorm_value = torch.stack(
                         [loss_record, barycenter_record, batchnorm_record]).cpu().tolist()
                     print(
@@ -349,8 +357,9 @@ class WMDDDistiller(BaseDistiller):
                 start=1,
             )
         ]
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

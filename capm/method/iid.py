@@ -10,6 +10,7 @@ from torch import nn
 
 from model.embedder_pool import EmbedderPool
 from registry import register_method
+from utils.profiling import nvtx_range
 
 from .idm import IDMDistiller
 
@@ -76,8 +77,8 @@ def _partition_expand(images: torch.Tensor) -> torch.Tensor:
 class IIDDistiller(IDMDistiller):
     """IDM distribution matching augmented with IID relation objectives."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         pool = self.cfg["auxiliary_pool"]
         self.auxiliary_pool = EmbedderPool(
             pool["archs"],
@@ -137,12 +138,21 @@ class IIDDistiller(IDMDistiller):
         images, labels = self._initial_images()
         image_optimizer = self._image_optimizer(images)
         networks, network_optimizers = self._initial_networks()
+        # DDP：初始化完成后按 rank 分流真实数据采样与增广（专用生成器，rank>0 用
+        # 派生种子，rank0 种子与单进程相同）。self.generator 不分流——初始化、
+        # match/训练的网络选择与视角采样等结构随机须各 rank 逐位一致，否则
+        # _opt_step 的集合通信序列会错位；拆分只在 DDP 下进行，单进程逐位不变。
+        if self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            self.data_generator = torch.Generator().manual_seed(
+                self._shard_seed(int(self.cfg.get("seed", 0))))
+            self.augment.generator = self.data_generator
         # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
         # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
         loss_sums = []
         history_meta = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._refresh_network_pool(iteration, networks, network_optimizers)
+            # match 的网络子集与辅助视角须各 rank 逐位一致，用不分流的 self.generator。
             match_indices = torch.randperm(len(networks), generator=self.generator)[
                 :min(int(self.cfg["match_networks"]), len(networks))
             ].tolist()
@@ -162,28 +172,30 @@ class IIDDistiller(IDMDistiller):
                     synthetic_labels = torch.full(
                         (synthetic_images.shape[0],), class_idx,
                         dtype=torch.long, device=self.device)
-                real_images, synthetic_images = self._augment_pair(
-                    real_images, synthetic_images)
-                real_images = self._easy_real_subset(
-                    matching_networks[0], real_images, class_idx)
-
                 image_optimizer.zero_grad(set_to_none=True)
-                loss = self._iid_loss(
-                    matching_networks,
-                    auxiliary_net,
-                    real_images,
-                    synthetic_images,
-                    synthetic_labels,
-                )
-                loss.backward()
-                image_optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real_images, synthetic_images = self._augment_pair(
+                        real_images, synthetic_images)
+                    real_images = self._easy_real_subset(
+                        matching_networks[0], real_images, class_idx)
+                    loss = self._iid_loss(
+                        matching_networks,
+                        auxiliary_net,
+                        real_images,
+                        synthetic_images,
+                        synthetic_labels,
+                    )
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
                 loss_sum += loss.detach()
 
             self._update_networks(networks, network_optimizers)
             view_name = self.auxiliary_pool.view_name(auxiliary_view)
             loss_sums.append(loss_sum)
             history_meta.append((iteration, view_name))
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                    iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0):
                 print(
                     f"[iid {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss_sum) / self.num_classes:.4f}"
@@ -202,8 +214,9 @@ class IIDDistiller(IDMDistiller):
             # expansion is deterministic, so materialize it in the artifact.
             result_images = _partition_expand(result_images)
             result_labels = result_labels.repeat(4)
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": result_images,
             "labels": result_labels,
@@ -276,6 +289,8 @@ class IIDDistiller(IDMDistiller):
         The per-network counters feed the official --syn_ce weight (the
         matching network's training accuracy in percent).
         """
+        # 训练子集的选择须各 rank 逐位一致（下方 _opt_step 的集合通信序列按此
+        # 对齐），故用不分流的 self.generator；真实 batch 来自已分流的 data 流。
         selected = torch.randperm(len(nets), generator=self.generator)[
             :min(int(self.cfg["train_networks"]), len(nets))
         ].tolist()
@@ -287,10 +302,13 @@ class IIDDistiller(IDMDistiller):
                 real_images, labels = self._random_real_batch(
                     int(self.cfg["network_train_batch"]))
                 optimizer.zero_grad(set_to_none=True)
-                logits = net(real_images)
-                loss = F.cross_entropy(logits, labels)
-                loss.backward()
-                optimizer.step()
+                with nvtx_range(f"{self.method_name}.net_loss"), self._autocast():
+                    logits = net(real_images)
+                    loss = F.cross_entropy(logits, labels)
+                with nvtx_range(f"{self.method_name}.net_backward"):
+                    loss.backward()
+                # 网络吃 rank 本地的真实 batch：梯度跨 rank 平均后再更新。
+                self._opt_step(optimizer)
                 correct = int(logits.detach().argmax(dim=1).eq(labels).sum())
                 net._iid_real_correct = getattr(net, "_iid_real_correct", 0) + correct
                 net._iid_real_total = getattr(net, "_iid_real_total", 0) + labels.shape[0]
@@ -302,7 +320,7 @@ class IIDDistiller(IDMDistiller):
             self.dst_train,
             self.num_classes,
             int(self.dcfg["batch_real_per_class"]),
-            generator=self.generator,
+            generator=self.data_generator,
             device=self.device,
         )
 

@@ -41,12 +41,13 @@
 method/            9 个方法实现（全部走统一 registry；capm.py 另有 DDP 专用 runner）
 registry/          方法注册表（无别名，_METHOD_ALIASES 为空）
 loss/              CAPM 损失与 optimal transport
-utils/             capm_targets（聚类/质心缓存）、evaluate、config、seed、profiling
+utils/             capm_targets（聚类/质心缓存）、evaluate、config、seed、profiling、
+                   distributed（DDP 基建，与 capm 同构）
 dataset/           数据加载与 dataset_info（含 mean/std，供合成图钳制）
 model/             网络定义与 embedder pool
-config/methods/    12 个 yaml；capm.yaml 是 CAPM 严格合并默认全集
+config/methods/    14 个 yaml；capm.yaml 是 CAPM 严格合并默认全集
 scripts/           run_method.py（统一入口）、run_capm.py（CAPM DDP/生产入口）等
-tests/             pytest（含 test_noaug_guard.py 静态禁增护栏）
+tests/             pytest，135 项（含 test_noaug_guard.py 静态禁增护栏）
 checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_noaug_*
 ```
 
@@ -69,6 +70,10 @@ $PY -m pytest tests/ -q
 
 # 跑一个已注册方法
 $PY scripts/run_method.py --method dm --config config/methods/dm.yaml
+
+# 任意方法 + DDP（torchrun 多进程；约定与 capm 相同，见其 AGENTS.md §3）
+$PY -m torch.distributed.run --nproc_per_node=2 --master_port=29571 \
+  scripts/run_method.py --method dm --device cuda --amp --distributed
 
 # 跑 CAPM（DDP / 生产入口）
 $PY scripts/run_capm.py --config config/methods/capm_cifar10_ipc10.yaml

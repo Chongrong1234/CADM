@@ -11,6 +11,7 @@ from torch import nn
 from model.nets import get_net
 from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official_siamese
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -62,8 +63,8 @@ def _record_relu_features(net: nn.Module) -> Iterator[list[torch.Tensor]]:
 class DataDAMDistiller(BaseDistiller):
     """Original attention-map and output matching loop from DataDAM."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -180,6 +181,8 @@ class DataDAMDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样与增广（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
         # 只进 history 的标量延迟物化：每 iteration 存 detach 张量，打印点单次同步，
         # 循环结束后一次性取回并重建 history（数值与原实现逐位一致）。
         loss_records = []
@@ -194,12 +197,15 @@ class DataDAMDistiller(BaseDistiller):
                 device=self.device,
             )
             net = self._new_network()
-            real_images, synthetic_images = self._batches(images, labels, real_by_class)
             optimizer.zero_grad(set_to_none=True)
-            loss, attention_loss, output_loss = self._loss(
-                net, real_images, synthetic_images)
-            loss.backward()
-            optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                real_images, synthetic_images = self._batches(
+                    images, labels, real_by_class)
+                loss, attention_loss, output_loss = self._loss(
+                    net, real_images, synthetic_images)
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(optimizer)
 
             loss_record = loss.detach()
             attention_record = attention_loss.detach()
@@ -207,7 +213,9 @@ class DataDAMDistiller(BaseDistiller):
             loss_records.append(loss_record)
             attention_records.append(attention_record)
             output_records.append(output_record)
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+            ):
                 loss_value, attention_value, output_value = torch.stack(
                     [loss_record, attention_record, output_record]).cpu().tolist()
                 print(
@@ -229,8 +237,9 @@ class DataDAMDistiller(BaseDistiller):
             for iteration, (loss_value, attention_value, output_value) in enumerate(
                 zip(loss_values, attention_values, output_values), start=1)
         ]
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

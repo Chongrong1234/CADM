@@ -75,8 +75,8 @@ def _rand_scale(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> t
     stream.set()
     sy = torch.rand(x.shape[0], device=x.device) * (ratio - 1.0 / ratio) + 1.0 / ratio
     if stream.siamese:
-        sx[:] = sx[0]
-        sy[:] = sy[0]
+        sx[:] = sx[0].clone()
+        sy[:] = sy[0].clone()
     theta = torch.zeros(x.shape[0], 2, 3, dtype=x.dtype, device=x.device)
     theta[:, 0, 0] = sx
     theta[:, 1, 1] = sy
@@ -90,7 +90,7 @@ def _rand_rotate(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> 
     theta_angle = (torch.rand(x.shape[0], device=x.device) - 0.5) * 2 * ratio
     theta_angle = theta_angle / 180.0 * torch.pi
     if stream.siamese:
-        theta_angle[:] = theta_angle[0]
+        theta_angle[:] = theta_angle[0].clone()
     theta = torch.zeros(x.shape[0], 2, 3, dtype=x.dtype, device=x.device)
     theta[:, 0, 0] = torch.cos(theta_angle)
     theta[:, 0, 1] = torch.sin(-theta_angle)
@@ -104,7 +104,7 @@ def _rand_flip(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> to
     stream.set()
     randf = torch.rand(x.size(0), 1, 1, 1, dtype=x.dtype, device=x.device)
     if stream.siamese:
-        randf[:] = randf[0]
+        randf[:] = randf[0].clone()
     return torch.where(randf < float(p.prob_flip), x.flip(3), x)
 
 
@@ -112,7 +112,7 @@ def _rand_brightness(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream)
     stream.set()
     randb = torch.rand(x.size(0), 1, 1, 1, dtype=x.dtype, device=x.device)
     if stream.siamese:
-        randb[:] = randb[0]
+        randb[:] = randb[0].clone()
     return x + (randb - 0.5) * float(p.brightness)
 
 
@@ -121,7 +121,7 @@ def _rand_saturation(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream)
     stream.set()
     rands = torch.rand(x.size(0), 1, 1, 1, dtype=x.dtype, device=x.device)
     if stream.siamese:
-        rands[:] = rands[0]
+        rands[:] = rands[0].clone()
     return (x - mean) * (rands * float(p.saturation)) + mean
 
 
@@ -130,7 +130,7 @@ def _rand_contrast(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -
     stream.set()
     randc = torch.rand(x.size(0), 1, 1, 1, dtype=x.dtype, device=x.device)
     if stream.siamese:
-        randc[:] = randc[0]
+        randc[:] = randc[0].clone()
     return (x - mean) * (randc + float(p.contrast)) + mean
 
 
@@ -142,8 +142,8 @@ def _rand_crop(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> to
     stream.set()
     ty = torch.randint(-shift_y, shift_y + 1, size=(x.size(0), 1, 1), device=x.device)
     if stream.siamese:
-        tx[:] = tx[0]
-        ty[:] = ty[0]
+        tx[:] = tx[0].clone()
+        ty[:] = ty[0].clone()
     grid_batch, grid_x, grid_y = torch.meshgrid(
         torch.arange(x.size(0), dtype=torch.long, device=x.device),
         torch.arange(x.size(2), dtype=torch.long, device=x.device),
@@ -164,8 +164,9 @@ def _rand_cutout(x: torch.Tensor, p: DiffAugmentParams, stream: _SeedStream) -> 
     stream.set()
     off_y = torch.randint(0, x.size(3) + (1 - cut_w % 2), size=(x.size(0), 1, 1), device=x.device)
     if stream.siamese:
-        off_x[:] = off_x[0]
-        off_y[:] = off_y[0]
+        # clone() 打断自重叠写：CPU 上 TensorIterator 拒绝别名拷贝（GPU 上原为未定义行为）。
+        off_x[:] = off_x[0].clone()
+        off_y[:] = off_y[0].clone()
     grid_batch, grid_x, grid_y = torch.meshgrid(
         torch.arange(x.size(0), dtype=torch.long, device=x.device),
         torch.arange(cut_h, dtype=torch.long, device=x.device),

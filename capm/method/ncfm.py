@@ -11,11 +11,13 @@ import random
 from pathlib import Path
 
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
 
 from model.nets import get_net
 from registry import register_method
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import class_tensor_cache, init_syn_from_real
@@ -152,8 +154,8 @@ class OfficialModelPool:
 class NCFMDistiller(BaseDistiller):
     """NCFM with no data augmentation and the official optimization schedule."""
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         if bool(self.cfg.get("dsa", False)):
             raise ValueError("Strict NCFM no-augmentation mode requires dsa=false")
         info = self.cfg["dataset_info"]
@@ -164,6 +166,9 @@ class NCFMDistiller(BaseDistiller):
         self.dcfg = self.cfg["distill"]
         self.ecfg = self.cfg["eval"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
+        # DDP 专用真实数据采样生成器；单进程为 None（_real_batches 保持原流），
+        # 在 distill() 合成数据初始化完成后启用。
+        self._real_generator = None
         self.decoder = MultiFormation(
             int(self.cfg.get("factor", 2)),
             str(self.cfg.get("decode_type", "single")),
@@ -195,6 +200,11 @@ class NCFMDistiller(BaseDistiller):
         return class_tensor_cache(self.dst_train, self.num_classes, device=self.device)
 
     def _real_batches(self):
+        # 单进程沿用 self.generator 原随机流（逐位不变）；DDP 改用按 rank 分流
+        # 的专用生成器，各 rank 采到不同真实批（batch-ensemble）。
+        generator = (
+            self._real_generator if self._real_generator is not None else self.generator
+        )
         batch_size = int(self.dcfg["batch_real_per_class"])
         batches = []
         for class_idx, images in enumerate(self.class_data):
@@ -203,7 +213,7 @@ class NCFMDistiller(BaseDistiller):
                 permutation = self.class_permutations[class_idx]
                 position = self.class_positions[class_idx]
                 if permutation is None or position >= permutation.numel():
-                    permutation = torch.randperm(images.shape[0], generator=self.generator)
+                    permutation = torch.randperm(images.shape[0], generator=generator)
                     position = 0
                 take = min(batch_size - sum(item.shape[0] for item in selected), permutation.numel() - position)
                 take_idx = permutation[position:position + take]
@@ -263,6 +273,20 @@ class NCFMDistiller(BaseDistiller):
         with torch.no_grad():
             images.copy_(torch.maximum(torch.minimum(images, self.upper_bound), self.lower_bound))
 
+    def _shared_mean(self, value: float) -> float:
+        """DDP 下对标量跨 rank 取均值；单进程原样返回（零通信、零数值差异）。"""
+        ctx = self.dist_ctx
+        if ctx is None or not ctx.enabled or ctx.world_size <= 1:
+            return float(value)
+        on_cuda = ctx.device.type == "cuda" and ctx.backend == "nccl"
+        reduced = torch.tensor(
+            [float(value)],
+            dtype=torch.float64,
+            device=ctx.device if on_cuda else torch.device("cpu"),
+        )
+        dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+        return float(reduced.item()) / ctx.world_size
+
     def distill(self):
         images, labels = init_syn_from_real(
             self.dst_train,
@@ -293,37 +317,56 @@ class NCFMDistiller(BaseDistiller):
                 self.cfg.get("image_scheduler_patience", self.dcfg.get("image_scheduler_patience", 500))
             ),
         )
+        # DDP：初始化完成后启用按 rank 分流的真实数据采样生成器（rank0 种子不变、
+        # rank>0 派生）。self.generator 兼驱动 pool 视角/插值采样、CF 频率与
+        # decoder subsample，这些随机流须各 rank 逐位一致，故不做 _shard_generator
+        # 原地分流；单进程 _real_generator 保持 None，数值与改动前逐位一致。
+        if self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            self._real_generator = torch.Generator().manual_seed(
+                self._shard_seed(int(self.cfg.get("seed", 0)))
+            )
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._clamp_images(images)
+            # pool 视角/插值选择走未分流的 self.generator，各 rank 逐位一致。
             net = self.pool.sample(self.generator)
             real_by_class = self._real_batches()
             # device 侧 float64 累加（fp32→fp64 精确、顺序不变），逐 class 的
             # float() 同步降为每 iter 一次（stack 后单次 D2H）。
             match_acc = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                synthetic = self._synthetic_class(images, labels, class_idx)
-                loss = self._match_loss(net, real_by_class[class_idx], synthetic)
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    synthetic = self._synthetic_class(images, labels, class_idx)
+                    loss = self._match_loss(net, real_by_class[class_idx], synthetic)
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                optimizer.step()
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                # match loss 吃 rank 本地真实批，梯度跨 rank 平均后再更新。
+                self._opt_step(optimizer)
                 match_acc += loss.detach()
 
             calibration_acc = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                synthetic = self._synthetic_class(images, labels, class_idx)
-                targets = torch.full(
-                    (synthetic.shape[0],), class_idx, dtype=torch.long, device=self.device
-                )
-                loss = F.cross_entropy(self.pool.final(synthetic), targets)
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    synthetic = self._synthetic_class(images, labels, class_idx)
+                    targets = torch.full(
+                        (synthetic.shape[0],), class_idx, dtype=torch.long, device=self.device
+                    )
+                    loss = F.cross_entropy(self.pool.final(synthetic), targets)
                 optimizer.zero_grad(set_to_none=True)
-                loss.backward()
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                # calibration 输入（梯度同步后的合成图 decode + 各 rank 相同的
+                # pool.final checkpoint 与未分流 decoder 随机流）逐位一致，
+                # 无需梯度 all-reduce，保留原 step()。
                 optimizer.step()
                 calibration_acc += loss.detach()
 
             match_sum, calibration_sum = torch.stack([match_acc, calibration_acc]).cpu().tolist()
             current_loss = (match_sum + calibration_sum) / self.num_classes
-            scheduler.step(current_loss)
+            # ReduceLROnPlateau 依赖本地 loss 标量：DDP 下各 rank loss 不同会让
+            # LR 计划分叉、合成图跨 rank 漂移，统一用跨 rank 均值驱动（单进程原值不变）。
+            scheduler.step(self._shared_mean(current_loss))
             record = {
                 "iter": iteration,
                 "match_loss": match_sum / self.num_classes,
@@ -332,7 +375,7 @@ class NCFMDistiller(BaseDistiller):
                 "lr": optimizer.param_groups[0]["lr"],
             }
             history.append(record)
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0):
                 print(
                     f"[ncfm {iteration}/{self.dcfg['iterations']}] "
                     f"match={record['match_loss']:.4f} "
@@ -340,9 +383,11 @@ class NCFMDistiller(BaseDistiller):
                     f"lr={record['lr']:.6g}"
                 )
 
+        # decode/导出为非随机后处理，各 rank 都执行；history 仅 rank0 落盘。
         output_images, output_labels = self._expanded_artifact(images, labels)
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": output_images,
             "labels": output_labels,

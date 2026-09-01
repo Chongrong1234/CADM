@@ -1,12 +1,14 @@
 """方法基类：统一构造契约、产物目录与标准产物格式。
 
 契约（所有方法一致）：
-  - 构造：Method(cfg, dst_train, dst_test, device)
+  - 构造：Method(cfg, dst_train, dst_test, device, dist_ctx=None)
       cfg        合并校验后的配置 dict（见 utils/config.py），含运行时注入的
                  cfg["dataset_info"] = {"channel", "im_size", "num_classes", "class_names"}；
       dst_train  真实训练集（torchvision 风格，需带 .targets；选择方法还要求可索引）；
       dst_test   真实测试集（选择方法可为 None）；
-      device     "cpu" / "cuda"。
+      device     "cpu" / "cuda"（DDP 下为按 local_rank 绑定的 "cuda:N"）；
+      dist_ctx   utils.distributed.DistContext 或 None（默认单进程；
+                 DDP 语义见 utils/distributed.py 模块 docstring）。
   - 子类只需实现 distill(self) -> dict：
       BaseDistiller 子类返回 {"images": Tensor[N,C,H,W], "labels": Tensor[N]}；
       BaseSelector  子类返回 {"indices": 一维整型 array-like}；
@@ -25,11 +27,18 @@ import json
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
 
+from utils.distributed import (
+    RANK_SEED_STRIDE,
+    DistContext,
+    all_finite_across_ranks,
+    shard_generator_for_rank,
+    sync_gradients_,
+)
 from utils.profiling import nvtx_range
 
 
@@ -39,11 +48,13 @@ class BaseMethod(ABC):
     method_name: str = ""   # 由 register_method 写入
     method_kind: str = ""
 
-    def __init__(self, args: Dict[str, Any], dst_train, dst_test, device: str):
+    def __init__(self, args: Dict[str, Any], dst_train, dst_test, device: str,
+                 dist_ctx: Optional[DistContext] = None):
         self.cfg = args
         self.dst_train = dst_train
         self.dst_test = dst_test
         self.device = device
+        self.dist_ctx = dist_ctx
         self.out_dir: Path = Path()  # run() 开始后可用
 
     def _autocast(self):
@@ -55,6 +66,48 @@ class BaseMethod(ABC):
         """
         enabled = bool(self.cfg.get("amp", False)) and torch.device(self.device).type == "cuda"
         return torch.autocast("cuda", dtype=torch.bfloat16, enabled=enabled)
+
+    @property
+    def _is_main(self) -> bool:
+        """DDP 下仅 rank0 负责落盘/打印；单进程恒为 True。"""
+        return self.dist_ctx is None or self.dist_ctx.is_main
+
+    def _opt_step(self, optimizer: torch.optim.Optimizer) -> None:
+        """``optimizer.step()`` 的 DDP 包装：先跨 rank 平均梯度再更新。
+
+        单进程时与 ``optimizer.step()`` 完全等价（零通信、零数值差异）。
+        调用方必须保证各 rank 的 ``_opt_step`` 调用序列一致（循环结构只能
+        依赖配置，不能依赖 rank 本地数据；本地数值分支用 ``_shared_isfinite``
+        对齐），否则集合通信会挂死。
+        """
+        if self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            sync_gradients_(
+                p for group in optimizer.param_groups for p in group["params"]
+            )
+        optimizer.step()
+
+    def _shard_generator(self, gen: Optional[torch.Generator]) -> None:
+        """DDP 采样分流：rank>0 重设生成器种子，rank0 保持原随机流。
+
+        在合成数据初始化之后、采样循环之前调用（初始化要求各 rank 同 seed
+        逐位一致；rank0 不重置，故 rank0 的采样流与单进程完全重合）。
+        """
+        if gen is not None and self.dist_ctx is not None and self.dist_ctx.world_size > 1:
+            shard_generator_for_rank(gen, self.dist_ctx.rank)
+
+    def _shard_seed(self, seed: int) -> int:
+        """DDP 下为 rank>0 派生新种子；单进程与 rank0 返回原种子。"""
+        if (
+            self.dist_ctx is not None
+            and self.dist_ctx.world_size > 1
+            and self.dist_ctx.rank > 0
+        ):
+            return (int(seed) + RANK_SEED_STRIDE * self.dist_ctx.rank) % (2**63 - 1)
+        return int(seed)
+
+    def _shared_isfinite(self, value: float) -> bool:
+        """各 rank 对 value 的 isfinite 取逻辑与（跳过坏 step 时保持通信一致）。"""
+        return all_finite_across_ranks(self.dist_ctx, value)
 
     @abstractmethod
     def distill(self) -> Dict[str, Any]:
@@ -79,6 +132,11 @@ class BaseMethod(ABC):
         result = dict(result)
         info = result.pop("info", {}) or {}
         artifact = self._validate(result)
+        if self.dist_ctx is not None:
+            # 等所有 rank 完成蒸馏（梯度同步已保证合成数据一致），再由 rank0 落盘。
+            self.dist_ctx.barrier()
+        if not self._is_main:
+            return self.out_dir
         torch.save(artifact, self.out_dir / "artifact.pt")
 
         meta = {

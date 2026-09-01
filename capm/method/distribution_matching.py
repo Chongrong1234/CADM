@@ -1,7 +1,6 @@
 """Distribution-matching baselines with random frozen encoders."""
 
 import json
-import math
 from typing import Callable
 
 import torch
@@ -12,6 +11,7 @@ from model.nets import get_net
 from registry import register_method
 from utils.diffaugment import DiffAugmentParams, diff_augment_official, sample_augment_token
 from utils.capm_targets import precompute_targets, precompute_test_centroids
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import (
@@ -54,8 +54,8 @@ class RandomFeatureDistiller(BaseDistiller):
     feature_loss: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
     use_dsa = False
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -202,6 +202,8 @@ class RandomFeatureDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.cfg.get("image_momentum", 0.5)),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
         history_losses: list[torch.Tensor] = []
         log_interval = int(self.dcfg["log_interval"])
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
@@ -215,14 +217,16 @@ class RandomFeatureDistiller(BaseDistiller):
             )
             image_optimizer.zero_grad(set_to_none=True)
             self._np_aug_syn = []
-            loss = self._distribution_loss(net, images, labels, real_by_class)
-            # main_loss_value 仅 np_reg 开启时被 finish_step 消费，避免无谓同步。
-            main_loss_value = float(loss.detach()) if self.np_reg is not None else None
-            if self.np_reg is not None and self._np_aug_syn:
-                aug_syn = torch.cat(self._np_aug_syn)
-                loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
-            loss.backward()
-            image_optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                loss = self._distribution_loss(net, images, labels, real_by_class)
+                # main_loss_value 仅 np_reg 开启时被 finish_step 消费，避免无谓同步。
+                main_loss_value = float(loss.detach()) if self.np_reg is not None else None
+                if self.np_reg is not None and self._np_aug_syn:
+                    aug_syn = torch.cat(self._np_aug_syn)
+                    loss = loss + self.np_reg.loss(aug_syn, labels.to(self.device))
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(image_optimizer)
             if self.np_reg is not None:
                 # finish_step expects the main-loss total summed over classes.
                 if self.loss_reduction == "mean":
@@ -232,7 +236,7 @@ class RandomFeatureDistiller(BaseDistiller):
             # 延迟物化：每 iter 只保留 detach 的标量，收尾一次性 D2H，
             # 不再每 iter 为 history 做一次 GPU→CPU 同步。
             history_losses.append(loss.detach())
-            if iteration == 1 or iteration % log_interval == 0:
+            if self._is_main and (iteration == 1 or iteration % log_interval == 0):
                 print(f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                       f"loss={float(loss.detach()):.4f}")
 
@@ -275,8 +279,8 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
     view as the DM branch and operates in the view's normalized feature space.
     """
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         pool_cfg = self.cfg["pool"]
         self.pool = EmbedderPool(
@@ -398,6 +402,9 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.cfg.get("image_momentum", 0.5)),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）；
+        # pool_generator 不分流，各 rank 采样同一组视角，保持 loss 结构一致。
+        self._shard_generator(self.generator)
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             net = self._new_network()
@@ -416,19 +423,21 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
             image_optimizer.zero_grad(set_to_none=True)
             train_total = self._pool_images.new_zeros(())
             centroid_total = self._pool_images.new_zeros(())
-            for class_idx, view in enumerate(sampled_views):
-                real_images = real_by_class[class_idx]
-                synthetic = self._pool_images[class_idx * self.ipc:(class_idx + 1) * self.ipc]
-                real_images, synthetic = self._augment_pair(real_images, synthetic)
-                train_features = EmbedderPool.forward_embed(net, real_images).detach()
-                synthetic_features = EmbedderPool.forward_embed(net, synthetic)
-                train_total = train_total + self._dm_loss(train_features, synthetic_features)
-                centroid_total = centroid_total + self._pool_centroid_loss(
-                    view, class_idx, synthetic
-                )
-            normalizer = self.num_classes if self.loss_reduction == "mean" else 1.0
-            loss = (train_total + self.oracle_lambda * centroid_total) / normalizer
-            # 单次同步取齐三个标量；isfinite 守护改为 host 侧 math.isfinite，语义相同。
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                for class_idx, view in enumerate(sampled_views):
+                    real_images = real_by_class[class_idx]
+                    synthetic = self._pool_images[class_idx * self.ipc:(class_idx + 1) * self.ipc]
+                    real_images, synthetic = self._augment_pair(real_images, synthetic)
+                    train_features = EmbedderPool.forward_embed(net, real_images).detach()
+                    synthetic_features = EmbedderPool.forward_embed(net, synthetic)
+                    train_total = train_total + self._dm_loss(train_features, synthetic_features)
+                    centroid_total = centroid_total + self._pool_centroid_loss(
+                        view, class_idx, synthetic
+                    )
+                normalizer = self.num_classes if self.loss_reduction == "mean" else 1.0
+                loss = (train_total + self.oracle_lambda * centroid_total) / normalizer
+            # 单次同步取齐三个标量；isfinite 守护改为各 rank 一致的全局判断，
+            # 避免部分 rank 跳过 all-reduce 导致集合通信挂死。
             loss_value, train_value, centroid_value = torch.stack(
                 [
                     loss.detach(),
@@ -436,11 +445,12 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                     centroid_total.detach() / normalizer,
                 ]
             ).cpu().tolist()
-            if not math.isfinite(loss_value):
-                print(
-                    f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
-                    f"non-finite loss={loss_value}; skipping update"
-                )
+            if not self._shared_isfinite(loss_value):
+                if self._is_main:
+                    print(
+                        f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
+                        f"non-finite loss={loss_value}; skipping update"
+                    )
                 history.append({
                     "iter": iteration,
                     "loss": loss_value,
@@ -450,8 +460,9 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                     "skipped_nonfinite": True,
                 })
                 continue
-            loss.backward()
-            image_optimizer.step()
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(image_optimizer)
             if self.image_min is not None and self.image_max is not None:
                 with torch.no_grad():
                     self._pool_images.copy_(
@@ -468,7 +479,7 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                 "views": [self.pool.view_name(view) for view in sampled_views],
             }
             history.append(record)
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0):
                 print(
                     f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                     f"loss={record['loss']:.4f} "
@@ -476,8 +487,9 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                     f"l_pool_centroid={record['l_pool_centroid']:.4f}"
                 )
 
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": self._pool_images.detach().cpu(),
             "labels": labels.detach().cpu(),
@@ -505,8 +517,8 @@ class M3D(RandomFeatureDistiller):
     matching and in the returned artifact.
     """
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         self.factor = int(self.cfg.get("factor", 2))
         if self.factor < 1:
             raise ValueError("M3D factor 必须不小于 1")
@@ -565,6 +577,8 @@ class M3D(RandomFeatureDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.cfg.get("image_momentum", 0.5)),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        self._shard_generator(self.generator)
         net = None
         history_losses: list[torch.Tensor] = []
         log_interval = int(self.dcfg["log_interval"])
@@ -582,15 +596,17 @@ class M3D(RandomFeatureDistiller):
             # float() 同步降为每 iter 零次（仅打印点同步一次）。
             loss_acc = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                real = real_by_class[class_idx].to(self.device)
-                synthetic, _ = self._decoded_class(images, labels, class_idx)
-                real, synthetic = self._augment_pair(real, synthetic)
-                real_features = EmbedderPool.forward_embed(net, real).detach()
-                synthetic_features = EmbedderPool.forward_embed(net, synthetic)
-                loss = self.feature_loss(real_features, synthetic_features)
                 image_optimizer.zero_grad(set_to_none=True)
-                loss.backward()
-                image_optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real = real_by_class[class_idx].to(self.device)
+                    synthetic, _ = self._decoded_class(images, labels, class_idx)
+                    real, synthetic = self._augment_pair(real, synthetic)
+                    real_features = EmbedderPool.forward_embed(net, real).detach()
+                    synthetic_features = EmbedderPool.forward_embed(net, synthetic)
+                    loss = self.feature_loss(real_features, synthetic_features)
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(image_optimizer)
                 loss_acc += loss.detach()
             if self.image_min is not None and self.image_max is not None:
                 with torch.no_grad():
@@ -599,7 +615,7 @@ class M3D(RandomFeatureDistiller):
                     )
 
             history_losses.append(loss_acc)
-            if iteration == 1 or iteration % log_interval == 0:
+            if self._is_main and (iteration == 1 or iteration % log_interval == 0):
                 print(f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                       f"loss={float(loss_acc) / self.num_classes:.4f}")
 

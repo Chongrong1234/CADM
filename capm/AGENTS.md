@@ -25,12 +25,13 @@ L_total = L_DM + lambda_np * L_NP_balanced
 method/            方法实现（全部走统一 registry；capm.py 另有 DDP 专用 runner）
 registry/          方法注册表（register_method / get_method，别名 k-center→kcenter 等）
 loss/              CAPM 损失与 optimal transport
-utils/             capm_targets（聚类/质心缓存）、evaluate、config、diffaugment、profiling
+utils/             capm_targets（聚类/质心缓存）、evaluate、config、diffaugment、profiling、
+                   distributed（DDP 基建：DistContext / setup_distributed / 梯度同步）
 dataset/           数据加载与 dataset_info（含 mean/std，供合成图钳制）
 model/             网络定义与 embedder pool
 config/methods/    每方法一个 yaml；eval.repeats 统一为 1；capm.yaml 是 CAPM 严格合并默认全集
 scripts/           run_method.py（统一入口）、run_capm.py（CAPM DDP/生产入口）、队列与评测脚本
-tests/             pytest，106 项
+tests/             pytest，163 项
 results/ results_v2/ results_np/   结果（多为符号链接或大产物）
 checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 ```
@@ -38,11 +39,15 @@ checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 ## 3. 常用命令
 
 ```bash
-# 测试（全量必须绿：106 passed）
+# 测试（全量必须绿：163 passed）
 .venv/bin/python -m pytest tests/ -q
 
 # 跑一个已注册方法（baseline / selector）
 .venv/bin/python scripts/run_method.py --method dm --config config/methods/dm.yaml
+
+# 任意方法 + DDP（torchrun 多进程；--distributed 交给 utils/distributed 初始化）
+.venv/bin/python -m torch.distributed.run --nproc_per_node=2 --master_port=29571 \
+  scripts/run_method.py --method dm --device cuda --amp --distributed
 
 # 跑 CAPM（DDP / 生产入口；配置经 config/methods/capm.yaml 严格合并）
 .venv/bin/python scripts/run_capm.py --config config/methods/capm_cifar10_ipc10.yaml
@@ -56,6 +61,22 @@ checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
 新增方法：在 `method/` 新建文件，类上用 `@register_method("name", "distiller"|"selector")`，
 实现 `distill()` 契约（见 `method/base.py` 模块 docstring），加
 `config/methods/<name>.yaml` 与对应 pytest。
+
+DDP 约定（`utils/distributed.py` + `method/base.py`，全方法已接入）：
+
+- 入口加 `--distributed`（torchrun 多进程启动）；`BaseMethod.__init__` 收
+  `dist_ctx=None`，单进程语义与旧版逐位一致。
+- 语义是 batch-ensemble：各 rank 同 seed 初始化同一份合成数据；初始化完成后真实
+  数据采样生成器按 rank 分流（`data_generator` 属性，rank0 保持原随机流）；每个
+  优化器 step 前用 `self._opt_step(optimizer)` 对参数梯度 all-reduce 求平均；
+  仅 rank0 落盘/打印（`self._is_main`）。
+- 依赖本地数值的跳步/调度分支（NaN 检查、plateau scheduler 等）用
+  `self._shared_isfinite(...)` / `self._shared_mean(...)` 跨 rank 对齐，避免各 rank
+  控制流分叉。
+- AMP：基类 `_autocast()`（bf16，仅 CUDA 生效）包住前向与 loss 计算。
+- 评测/池训练脚本（evaluate_synthetic、evaluate_real_upper、train_checkpoint_pool、
+  train_dance_models、train_ncfm_pool）走任务级分片：任务按 rank 交错、
+  all_gather_object 汇总，结果与单进程一致。
 
 ## 4. 实验协议（反馈结果时必须遵守）
 

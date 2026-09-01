@@ -26,6 +26,7 @@ from utils.diffaugment import (
     diff_augment_official,
     diff_augment_official_siamese,
 )
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import init_syn_from_real, real_batch_per_class
@@ -90,8 +91,8 @@ class CAFEDistiller(BaseDistiller):
 
     use_dsa = False
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -106,6 +107,20 @@ class CAFEDistiller(BaseDistiller):
             int(self.cfg.get("dsa_pad", 4)),
             self.generator,
         )
+        # DDP：watch batch 采样与内层合成集增广决定动态双层循环的退出时机，
+        # 要求各 rank 逐位一致——多 rank 时改用独立的未分流生成器；
+        # 单进程仍复用主生成器交错流，数值与改动前逐位一致。
+        if dist_ctx is not None and dist_ctx.world_size > 1:
+            self._sync_generator = torch.Generator().manual_seed(
+                int(self.cfg.get("seed", 0)))
+            self.augment_inner = SiameseDiffAugment(
+                str(self.cfg.get("dsa_strategy", "color_crop_cutout_flip_scale_rotate")),
+                int(self.cfg.get("dsa_pad", 4)),
+                self._sync_generator,
+            )
+        else:
+            self._sync_generator = self.generator
+            self.augment_inner = self.augment
 
     def _new_network(self) -> nn.Module:
         return get_net(
@@ -139,8 +154,10 @@ class CAFEDistiller(BaseDistiller):
             return diff_augment_official(images, strategy, params=self.official_aug_params)
         if self.diffaug_impl != "local":
             raise ValueError(f"Unknown diffaug_impl: {self.diffaug_impl}")
-        params = self.augment.sample(*images.shape[-2:])
-        return self.augment.apply(images, params)
+        # 内层增广走未分流的 augment_inner（official 实现本就走全局 RNG），
+        # 保证各 rank 的 student 网络训练输入逐位一致。
+        params = self.augment_inner.sample(*images.shape[-2:])
+        return self.augment_inner.apply(images, params)
 
     def _matching_and_discrimination_loss(
         self,
@@ -199,11 +216,13 @@ class CAFEDistiller(BaseDistiller):
         return correct / max(1, total)
 
     def _watch_batch(self):
+        # watch batch 驱动动态双层循环的退出判定，各 rank 必须逐位一致：
+        # 走独立的未分流生成器（单进程下 _sync_generator 即 self.generator）。
         return real_batch_per_class(
             self.dst_train,
             self.num_classes,
             _WATCH_PER_CLASS,
-            generator=self.generator,
+            generator=self._sync_generator,
             device=self.device,
         )
 
@@ -240,19 +259,26 @@ class CAFEDistiller(BaseDistiller):
                 device=self.device,
             )
             image_optimizer.zero_grad(set_to_none=True)
-            matching, discrimination = self._matching_and_discrimination_loss(
-                net, images, labels, real_by_class)
-            loss = matching + discrimination
-            loss.backward()
-            image_optimizer.step()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                matching, discrimination = self._matching_and_discrimination_loss(
+                    net, images, labels, real_by_class)
+                loss = matching + discrimination
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            self._opt_step(image_optimizer)
             # 只进 history：先存 detach 张量，本方法返回前单次同步取回
             latest_match = matching.detach()
             latest_discrimination = discrimination.detach()
 
             accuracies.append(self._network_accuracy(net, self._watch_batch()))
-            if (
-                len(accuracies) == accuracies.maxlen
+            # 退出判定依赖本地精度窗口：经 _shared_isfinite 对各 rank 取逻辑与
+            # （退出=0.0，继续=inf），防止浮点噪声使各 rank 退出时机错位、
+            # _opt_step 调用序列不一致而挂死集合通信；单进程即本地判断。
+            if self._shared_isfinite(
+                0.0
+                if len(accuracies) == accuracies.maxlen
                 and max(accuracies) - min(accuracies) < float(self.cfg["outer_tolerance"])
+                else float("inf")
             ):
                 match_value, discrimination_value = self._materialize_scalars(
                     latest_match, latest_discrimination)
@@ -275,14 +301,21 @@ class CAFEDistiller(BaseDistiller):
         accuracies = deque(maxlen=_WATCH_WINDOW)
         for step in range(1, int(self.cfg["inner_max_steps"]) + 1):
             network_optimizer.zero_grad(set_to_none=True)
-            loss = F.cross_entropy(net(self._augment_inner(images.detach())), labels)
-            loss.backward()
+            with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                loss = F.cross_entropy(net(self._augment_inner(images.detach())), labels)
+            with nvtx_range(f"{self.method_name}.backward"):
+                loss.backward()
+            # 内层全部输入（梯度同步后的合成集 + 未分流的增广流）在各 rank 逐位
+            # 一致，student 网络天然同步演进，保留本地 step 不做梯度同步。
             network_optimizer.step()
 
             accuracies.append(self._network_accuracy(net, self._watch_batch()))
-            if (
-                len(accuracies) == accuracies.maxlen
+            # 同外层：退出判定经各 rank 逻辑与对齐，单进程为本地判断。
+            if self._shared_isfinite(
+                0.0
+                if len(accuracies) == accuracies.maxlen
                 and max(accuracies) - min(accuracies) > float(self.cfg["inner_tolerance"])
+                else float("inf")
             ):
                 return step
         return int(self.cfg["inner_max_steps"])
@@ -312,6 +345,9 @@ class CAFEDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）；
+        # _sync_generator（watch batch / 内层增广）是独立对象，不受分流影响。
+        self._shard_generator(self.generator)
         history = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             self._adjust_image_lr(image_optimizer, iteration)
@@ -333,15 +369,19 @@ class CAFEDistiller(BaseDistiller):
                 "inner_steps": inner_steps,
             }
             history.append(record)
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+            ):
                 print(
                     f"[{self.method_name} {iteration}/{self.dcfg['iterations']}] "
                     f"loss={record['loss']:.4f} "
                     f"outer={outer_steps} inner={inner_steps}"
                 )
 
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        # history 各 rank 都维护，仅 rank0 落盘。
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),

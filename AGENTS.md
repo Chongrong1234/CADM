@@ -41,8 +41,7 @@ L_total = L_DM + lambda_np * L_NP_balanced
 
 ```text
 CADM/
-├── README.md                  # 项目入口说明（注意：其中 launch_cifar10_capm_resnet50_init.sh
-│                              #  与 evaluate_cifar10_capm_split.sh 两个脚本已不存在，属过时引用）
+├── README.md                  # 项目入口说明
 ├── 跨架构原型匹配方案.md        # CAPM 初始设计文档（当前形态以 TRIAL_LOG.md 为准）
 ├── 实验运行规范.md              # 用户定下的实验运行规范（tmux、3 seed、λ 网格、lark 上报等）
 ├── capm/                      # 可运行工程（所有命令的工作目录）
@@ -54,8 +53,9 @@ CADM/
     ├── model/                 # nets/ 本地网络实现与注册表；embedder_pool.py 冻结视角池
     ├── registry/              # 方法注册表（register_method / get_method，含别名）
     ├── scripts/               # 数据准备、训练、蒸馏、评测、队列 shell 脚本入口
-    ├── tests/                 # pytest 测试（当前 114 项，全量必须绿）
-    ├── utils/                 # 严格配置、原型预计算缓存、训练评测、种子、剖析工具
+    ├── tests/                 # pytest 测试（当前 163 项，全量必须绿）
+    ├── utils/                 # 严格配置、原型预计算缓存、训练评测、种子、剖析、
+    │                          #   distributed（DDP 基建）工具
     ├── docs/methods/*.html    # 各方法说明页，由 scripts/gen_roadmap_docs.py 生成
     ├── roadmap.html           # 方法/结果索引页，同由 gen_roadmap_docs.py 生成
     ├── AGENTS.md / HANDOFF.md / TRIAL_LOG.md   # 协作约束 / 实验快照 / 实验台账
@@ -72,7 +72,7 @@ CADM/
 ```bash
 cd capm
 
-# 测试（当前 114 项，提交前必须全绿）
+# 测试（当前 163 项，提交前必须全绿）
 .venv/bin/python -m pytest tests/ -q
 .venv/bin/python -m pytest tests/test_capm.py -q     # 单文件
 .venv/bin/python scripts/smoke_capm_models.py \
@@ -81,6 +81,10 @@ cd capm
 # 跑任一已注册基线 / 选择器
 .venv/bin/python scripts/run_method.py --method dm --device cuda \
   --override ipc=10 --override distill.iterations=3000
+
+# 任一方法 + DDP/混合精度（torchrun 多进程，batch-ensemble 语义见第 5 节）
+.venv/bin/python -m torch.distributed.run --nproc_per_node=2 --master_port=29571 \
+  scripts/run_method.py --method dm --device cuda --amp --distributed
 
 # 跑 CAPM（生产/DDP 入口；配置经 config/methods/capm.yaml 严格合并）
 .venv/bin/python scripts/train_checkpoint_pool.py \
@@ -127,6 +131,13 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
 - **CAPM 双入口**：`scripts/run_capm.py`（DDP/生产）与 registry 适配器（单进程调试）
   共用 `method/capm.py` 中的编排逻辑（init checkpoint → embedder pool → targets
   预计算 → 初始化 medoids），改动时保持两者一致。
+- **DDP 契约**（`utils/distributed.py` + `method/base.py`，全部方法已接入）：
+  batch-ensemble 语义——各 rank 同 seed 初始化同一份合成数据，真实数据采样按
+  rank 分流（`data_generator`），优化器 step 前经 `self._opt_step` 对梯度
+  all-reduce 求平均，仅 rank0 落盘；单进程路径与旧版逐位一致。依赖本地数值的
+  控制流分支用 `self._shared_isfinite` / `self._shared_mean` 跨 rank 对齐。
+  评测与池训练脚本（evaluate_synthetic、evaluate_real_upper、train_checkpoint_pool、
+  train_dance_models、train_ncfm_pool）按任务交错分片、all_gather 汇总。
 - **网络**：`model/nets/__init__.py` 的注册表含 ConvNet3/IN/BN、VGG11-19、
   ResNet18-152、MobileNetV2、ViTTiny、MLPMixerS、MLP、LeNet、AlexNet（部分移植自
   DeepCore，现本地维护）。可作 embedding 的网络必须提供 `embedding_recorder` 与

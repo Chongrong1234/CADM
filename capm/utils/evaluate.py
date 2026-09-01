@@ -6,11 +6,13 @@ import statistics
 from typing import Callable, Dict, Mapping, Optional, Sequence
 
 import torch
+import torch.distributed as dist
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
 from model.nets import get_net
 from utils.diffaugment import DiffAugmentParams, diff_augment_official
+from utils.distributed import DistContext
 from utils.profiling import nvtx_range
 
 
@@ -292,15 +294,24 @@ def evaluate_syn(
     select_best: bool = False,
     test_interval: Optional[int] = None,
     amp: bool = False,
+    dist_ctx: Optional[DistContext] = None,
 ) -> Dict[str, float]:
-    """Train each evaluation architecture on the synthetic artifact."""
+    """Train each evaluation architecture on the synthetic artifact.
+
+    dist_ctx（DDP）下把 (arch, repeat) 任务按 rank 交错分片：每个任务的 seed
+    与单进程一致，all-gather 汇总后的结果与单进程逐位相同；JSON 仅 rank0 写。
+    """
 
     data = torch.load(syn_path, map_location="cpu", weights_only=True)
     images, labels = data["images"], data["labels"]
-    print(
-        f"[evaluate] synthetic={syn_path}, images={images.shape[0]}, "
-        f"iteration={data.get('iteration')}"
-    )
+    ctx = dist_ctx if (dist_ctx is not None and dist_ctx.enabled) else None
+    rank = ctx.rank if ctx is not None else 0
+    world_size = ctx.world_size if ctx is not None else 1
+    if ctx is None or ctx.is_main:
+        print(
+            f"[evaluate] synthetic={syn_path}, images={images.shape[0]}, "
+            f"iteration={data.get('iteration')}"
+        )
     train_set = TensorDataset(images, labels)
     if augment_train:
         if not dsa:
@@ -314,54 +325,71 @@ def evaluate_syn(
     else:
         augment_fn = None
 
+    # DDP：把 (arch, repeat) 任务按 rank 交错分片；每任务 seed 与单进程一致，
+    # all-gather 汇总后与单进程结果逐位相同。
+    tasks = [(arch, repeat_idx) for arch in archs for repeat_idx in range(int(repeats))]
+    local_accs: Dict[str, Dict[int, float]] = {}
+    for arch, repeat_idx in tasks[rank::world_size]:
+        run_seed = int(seed) + repeat_idx
+        print(f"[evaluate] arch={arch} repeat={repeat_idx + 1}/{repeats} "
+              f"seed={run_seed} rank={rank}")
+        torch.manual_seed(run_seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(run_seed)
+        net = get_net(arch, channel, num_classes, im_size)
+        with nvtx_range(f"evaluate.train.{arch}"):
+            acc = train_net(
+                net,
+                train_set,
+                test_set,
+                epochs=epochs,
+                batch_size=batch_size,
+                lr=lr,
+                momentum=momentum,
+                weight_decay=weight_decay,
+                nesterov=nesterov,
+                min_lr=min_lr,
+                device=device,
+                print_freq=print_freq,
+                num_workers=num_workers,
+                augment_fn=augment_fn,
+                scheduler_type=scheduler_type,
+                test_interval=int(test_interval or epochs),
+                optimizer_type=optimizer_type,
+                adamw_lr=adamw_lr,
+                select_best=select_best,
+                amp=amp,
+            )
+        local_accs.setdefault(arch, {})[repeat_idx] = acc
+
+    if ctx is not None:
+        gathered: list = [None] * world_size
+        dist.all_gather_object(gathered, local_accs)
+    else:
+        gathered = [local_accs]
+
     accuracies: Dict[str, float] = {}
     repeat_details: Dict[str, list[float]] = {}
     for arch in archs:
-        print(f"[evaluate] arch={arch} start")
-        repeat_accs = []
-        for repeat_idx in range(int(repeats)):
-            run_seed = int(seed) + repeat_idx
-            print(f"[evaluate] arch={arch} repeat={repeat_idx + 1}/{repeats} seed={run_seed}")
-            torch.manual_seed(run_seed)
-            if torch.cuda.is_available():
-                torch.cuda.manual_seed_all(run_seed)
-            net = get_net(arch, channel, num_classes, im_size)
-            with nvtx_range(f"evaluate.train.{arch}"):
-                repeat_accs.append(train_net(
-                    net,
-                    train_set,
-                    test_set,
-                    epochs=epochs,
-                    batch_size=batch_size,
-                    lr=lr,
-                    momentum=momentum,
-                    weight_decay=weight_decay,
-                    nesterov=nesterov,
-                    min_lr=min_lr,
-                    device=device,
-                    print_freq=print_freq,
-                    num_workers=num_workers,
-                    augment_fn=augment_fn,
-                    scheduler_type=scheduler_type,
-                    test_interval=int(test_interval or epochs),
-                    optimizer_type=optimizer_type,
-                    adamw_lr=adamw_lr,
-                    select_best=select_best,
-                    amp=amp,
-                ))
+        per_repeat: Dict[int, float] = {}
+        for part in gathered:
+            per_repeat.update(part.get(arch, {}))
+        repeat_accs = [per_repeat[i] for i in sorted(per_repeat)]
         repeat_details[arch] = repeat_accs
         accuracies[arch] = statistics.fmean(repeat_accs)
-        std = statistics.pstdev(repeat_accs) if len(repeat_accs) > 1 else 0.0
-        print(f"[evaluate] {arch}: test top1 = {accuracies[arch]:.2f} +/- {std:.2f}")
+        if ctx is None or ctx.is_main:
+            std = statistics.pstdev(repeat_accs) if len(repeat_accs) > 1 else 0.0
+            print(f"[evaluate] {arch}: test top1 = {accuracies[arch]:.2f} +/- {std:.2f}")
 
-    print("[evaluate] summary=" + json.dumps(accuracies, indent=1))
-    if json_path:
-        os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
-        with open(json_path, "w", encoding="utf-8") as file:
-            json.dump(
-                {"syn": syn_path, "accs": accuracies, "repeat_accs": repeat_details},
-                file,
-                ensure_ascii=False,
-                indent=1,
-            )
+    if ctx is None or ctx.is_main:
+        print("[evaluate] summary=" + json.dumps(accuracies, indent=1))
+        if json_path:
+            os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
+            with open(json_path, "w", encoding="utf-8") as file:
+                json.dump(
+                    {"syn": syn_path, "accs": accuracies, "repeat_accs": repeat_details},
+                    file,
+                    ensure_ascii=False,
+                    indent=1,
+                )
     return accuracies

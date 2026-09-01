@@ -12,6 +12,7 @@ from utils.diffaugment import (
     diff_augment_official,
     diff_augment_official_siamese,
 )
+from utils.profiling import nvtx_range
 
 from .base import BaseDistiller
 from .common import (
@@ -45,8 +46,8 @@ class DSDMDistiller(BaseDistiller):
     updated images under a fresh decode+augment pass.
     """
 
-    def __init__(self, args, dst_train, dst_test, device):
-        super().__init__(args, dst_train, dst_test, device)
+    def __init__(self, args, dst_train, dst_test, device, dist_ctx=None):
+        super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
@@ -219,6 +220,11 @@ class DSDMDistiller(BaseDistiller):
             lr=float(self.dcfg["image_lr"]),
             momentum=float(self.dcfg["image_momentum"]),
         )
+        # DDP：初始化完成后按 rank 分流真实数据采样（rank0 保持原随机流）。
+        # view 采样、decode、增广与真实采样共用 self.generator；拆分随机流会
+        # 改变单进程数值，故整体分流——各 rank 的 view+batch+增广构成
+        # batch-ensemble 成员，经 _opt_step 平均梯度后合成图各 rank 一致。
+        self._shard_generator(self.generator)
         history_prototypes: list[torch.Tensor | None] = [None] * self.num_classes
         # loss 只进 history：用 device 侧 float64 累加器（与 Python float 顺序累加
         # 逐位一致），打印点单次同步，循环结束后一次性物化并重建 history。
@@ -237,20 +243,21 @@ class DSDMDistiller(BaseDistiller):
             )
             loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
             for class_idx in range(self.num_classes):
-                real_images = real_by_class[class_idx].to(self.device)
-                synthetic_images, _ = self._sample_synthetic(images, labels, class_idx)
-                real_images, synthetic_images = self._augment_pair(
-                    real_images, synthetic_images)
-
                 optimizer.zero_grad(set_to_none=True)
-                prior = (
-                    history_prototypes[class_idx]
-                    if iteration > int(self.cfg["smooth_start_iteration"])
-                    else None
-                )
-                loss = self._loss(net, real_images, synthetic_images, prior)
-                loss.backward()
-                optimizer.step()
+                with nvtx_range(f"{self.method_name}.loss"), self._autocast():
+                    real_images = real_by_class[class_idx].to(self.device)
+                    synthetic_images, _ = self._sample_synthetic(images, labels, class_idx)
+                    real_images, synthetic_images = self._augment_pair(
+                        real_images, synthetic_images)
+                    prior = (
+                        history_prototypes[class_idx]
+                        if iteration > int(self.cfg["smooth_start_iteration"])
+                        else None
+                    )
+                    loss = self._loss(net, real_images, synthetic_images, prior)
+                with nvtx_range(f"{self.method_name}.backward"):
+                    loss.backward()
+                self._opt_step(optimizer)
                 loss_sum += loss.detach()
 
             # Official DSDM refreshes the per-class history prototypes after
@@ -281,7 +288,9 @@ class DSDMDistiller(BaseDistiller):
             view_name = self.pool.view_name(view)
             loss_sums.append(loss_sum)
             history_meta.append((iteration, view_name))
-            if iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0:
+            if self._is_main and (
+                iteration == 1 or iteration % int(self.dcfg["log_interval"]) == 0
+            ):
                 print(
                     f"[dsdm {iteration}/{self.dcfg['iterations']}] "
                     f"loss={float(loss_sum) / self.num_classes:.4f} view={view_name}"
@@ -293,8 +302,9 @@ class DSDMDistiller(BaseDistiller):
             for (iteration, view_name), loss_total in zip(history_meta, loss_totals)
         ]
         output_images, output_labels = self._expanded_artifact(images, labels)
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": output_images,
             "labels": output_labels,
