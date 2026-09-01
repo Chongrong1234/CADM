@@ -14,12 +14,16 @@ from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 from torch import nn
 
 from loss.capm import (
     EmaTanhBalancer,
     batched_greedy_prototype_loss,
+    classification_ce_loss,
+    classification_cos_margin_loss,
     prototype_matching_loss,
+    relational_gram_loss,
 )
 from model.embedder_pool import EmbedderPool, ViewKey
 from model.nets import get_net
@@ -185,6 +189,101 @@ class CAPMDistiller:
             cap_multiplier=self.np_cap_multiplier,
             eps=self.np_balance_eps,
         )
+        # cls_loss：可选的第三项跨架构分类质心判别损失，默认关闭。关闭时不产生
+        # 任何额外计算/RNG 消耗（run() 整段跳过），蒸馏行为与无此特性时一致。
+        cls_loss_cfg = cfg.get("cls_loss", {})
+        self.cls_loss_enabled = bool(cls_loss_cfg.get("enabled", False))
+        self.cls_mode = str(cls_loss_cfg.get("mode", "ce"))
+        self.lambda_cls = float(cls_loss_cfg.get("lambda_cls", 1.0))
+        self.cls_margin = float(cls_loss_cfg.get("margin", 0.2))
+        # normalize_features：仅 ce 模式生效——true 时先 L2 归一化 raw 特征再过
+        # fc（单位球面线性判别，消除"增大模长降 CE"的作弊路径）；cos_margin
+        # 内部天然已归一化，此键对其无作用。缺省 false 保持既有行为。
+        self.cls_normalize_features = cls_loss_cfg.get("normalize_features", False)
+        if not isinstance(self.cls_normalize_features, bool):
+            raise ValueError("cls_loss.normalize_features must be a bool")
+        cls_balance_cfg = cls_loss_cfg.get("balance", {})
+        self.cls_balance_enabled = bool(cls_balance_cfg.get("enabled", True))
+        self.cls_balance_mode = str(cls_balance_cfg.get("mode", "ema_tanh"))
+        self.cls_ema_decay = float(cls_balance_cfg.get("ema_decay", 0.99))
+        self.cls_cap_multiplier = float(cls_balance_cfg.get("cap_multiplier", 3.0))
+        self.cls_balance_eps = float(cls_balance_cfg.get("eps", 1e-8))
+        if self.cls_loss_enabled:
+            if self.cls_mode not in {"ce", "cos_margin"}:
+                raise ValueError("cls_loss.mode must be 'ce' or 'cos_margin'")
+            if self.lambda_cls <= 0.0:
+                raise ValueError("cls_loss.lambda_cls must be positive")
+            if self.cls_margin <= 0.0:
+                raise ValueError("cls_loss.margin must be positive")
+            if self.cls_balance_enabled and self.cls_balance_mode != "ema_tanh":
+                raise ValueError("cls_loss.balance.mode must be 'ema_tanh'")
+            if not 0.0 <= self.cls_ema_decay < 1.0:
+                raise ValueError("cls_loss.balance.ema_decay must be in [0, 1)")
+            if self.cls_cap_multiplier <= 0.0:
+                raise ValueError("cls_loss.balance.cap_multiplier must be positive")
+            # cls_loss 依赖各视角网络的分类头（fc 行向量即分类质心）；结构性
+            # 契约直接验证，不静默降级。
+            for view, net in self.pool.nets.items():
+                get_last_layer = getattr(net, "get_last_layer", None)
+                classifier = get_last_layer() if callable(get_last_layer) else None
+                if (
+                    not isinstance(classifier, nn.Linear)
+                    or classifier.weight.shape[0] != num_classes
+                ):
+                    raise ValueError(
+                        "cls_loss requires every pool net to expose get_last_layer() "
+                        f"returning an nn.Linear with {num_classes} classes; "
+                        f"view {self.pool.view_name(view)} does not"
+                    )
+        self.cls_balancer = EmaTanhBalancer(
+            num_classes,
+            enabled=self.cls_loss_enabled and self.cls_balance_enabled,
+            decay=self.cls_ema_decay,
+            cap_multiplier=self.cls_cap_multiplier,
+            eps=self.cls_balance_eps,
+        )
+        # rel_loss：可选的第四项跨视角关系一致性损失（Gram 对齐）——约束同一批
+        # 合成图在任意两个教师视角下的两两余弦相似度结构一致。默认关闭；关闭时
+        # 不产生任何额外计算/RNG 消耗（run() 整段跳过），蒸馏行为与现状逐位一致。
+        rel_loss_cfg = cfg.get("rel_loss", {})
+        self.rel_loss_enabled = bool(rel_loss_cfg.get("enabled", False))
+        self.lambda_rel = float(rel_loss_cfg.get("lambda_rel", 1.0))
+        self.rel_pairs_per_step = int(rel_loss_cfg.get("pairs_per_step", 1))
+        rel_balance_cfg = rel_loss_cfg.get("balance", {})
+        self.rel_balance_enabled = bool(rel_balance_cfg.get("enabled", True))
+        self.rel_balance_mode = str(rel_balance_cfg.get("mode", "ema_tanh"))
+        self.rel_ema_decay = float(rel_balance_cfg.get("ema_decay", 0.99))
+        self.rel_cap_multiplier = float(rel_balance_cfg.get("cap_multiplier", 3.0))
+        self.rel_balance_eps = float(rel_balance_cfg.get("eps", 1e-8))
+        if self.rel_loss_enabled:
+            if self.lambda_rel <= 0.0:
+                raise ValueError("rel_loss.lambda_rel must be positive")
+            if self.rel_pairs_per_step <= 0:
+                raise ValueError("rel_loss.pairs_per_step must be a positive integer")
+            if self.rel_balance_enabled and self.rel_balance_mode != "ema_tanh":
+                raise ValueError("rel_loss.balance.mode must be 'ema_tanh'")
+            if not 0.0 <= self.rel_ema_decay < 1.0:
+                raise ValueError("rel_loss.balance.ema_decay must be in [0, 1)")
+            if self.rel_cap_multiplier <= 0.0:
+                raise ValueError("rel_loss.balance.cap_multiplier must be positive")
+            # 每步无放回采样 2*pairs_per_step 个互异视角；视角数不足是结构性
+            # 违约，直接报错而不静默降级（如重复采样）。
+            if 2 * self.rel_pairs_per_step > len(self.pool.views):
+                raise ValueError(
+                    "rel_loss.pairs_per_step requires at least "
+                    f"{2 * self.rel_pairs_per_step} pool views, "
+                    f"got {len(self.pool.views)}"
+                )
+        # num_classes=1：balancer 内部除法为恒等，update 时显式传入
+        # dm_total/num_classes，dm_ema 因此跟踪 per-class DM 均值，
+        # 与 NP/cls 平衡器同一参照尺度。
+        self.rel_balancer = EmaTanhBalancer(
+            1,
+            enabled=self.rel_loss_enabled and self.rel_balance_enabled,
+            decay=self.rel_ema_decay,
+            cap_multiplier=self.rel_cap_multiplier,
+            eps=self.rel_balance_eps,
+        )
         self.iterations = int(cfg["distill"]["iterations"])
         self.log_interval = int(cfg["distill"]["log_interval"])
         self.save_interval = int(cfg["distill"]["save_interval"])
@@ -205,6 +304,9 @@ class CAPMDistiller:
         # Dedicated stream for random prototype assignment so the view/DM
         # streams stay identical to the greedy/nearest runs at the same seed.
         self.assignment_generator = torch.Generator().manual_seed(seed + 7919)
+        # Dedicated stream for rel_loss view-pair sampling so the DM/view/augment
+        # streams stay identical to runs with rel_loss disabled at the same seed.
+        self.rel_generator = torch.Generator().manual_seed(seed + 15485863)
         self.augment = SiameseDiffAugment(
             self.dsa_strategy,
             self.dsa_pad,
@@ -616,6 +718,77 @@ class CAPMDistiller:
             ]
         )
 
+    def _cls_class_loss(
+        self,
+        view: ViewKey,
+        class_idx: int,
+        augment_seed: int | None = None,
+        augmented_images: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """该类合成图在采样视角下的分类质心判别损失（forward_embed 的 raw 特征）。
+
+        取图方式与 ``_centroid_class_features`` 完全一致：official DiffAugment
+        （或无增强）下复用 DM 分支同 seed 的增强结果，否则按
+        ``augment_seeds[class_idx]`` 走 ``_augment_synthetic`` 重算。
+        """
+        if augmented_images is None:
+            images = self._decoded_class_images(class_idx)
+            images = self._augment_synthetic(images, seed=augment_seed)
+        else:
+            images = augmented_images
+        net = self.pool.get(view)
+        features = self.pool.forward_embed(net, images)
+        classifier = net.get_last_layer()
+        labels = torch.full(
+            (images.shape[0],), class_idx, dtype=torch.long, device=images.device
+        )
+        if self.cls_mode == "ce":
+            if self.cls_normalize_features:
+                features = F.normalize(features, dim=-1)
+            return classification_ce_loss(classifier(features), labels)
+        return classification_cos_margin_loss(
+            features, classifier.weight, labels, self.cls_margin
+        )
+
+    def _rel_pair_losses(
+        self,
+        owned_classes: List[int],
+        augment_seeds: List,
+        syn_augs: List[torch.Tensor],
+    ) -> torch.Tensor:
+        """Per-pair cross-view relational (Gram alignment) losses.
+
+        取图逻辑与 ``_cls_class_loss`` 完全一致：official DiffAugment（或无
+        增强）下复用 DM 分支同 seed 的增强结果 ``syn_augs``，否则按
+        ``augment_seeds[class_idx]`` 走 ``_augment_synthetic``；按类序 cat 成
+        [N, C, H, W]，梯度通路由 syn_augs 保留到 self.S。视角对用专用
+        ``rel_generator`` 从 pool.views 均匀无放回采样（2*pairs_per_step 个
+        互异视角依次两两配对）；每对取两视角的 raw 特征（不做 target 标准化
+        ——Gram 在余弦空间，尺度无关）计算 ``relational_gram_loss``。
+        返回 [pairs_per_step]。
+        """
+        images = [
+            syn_augs[i]
+            if self.np_reuses_dm_augmented
+            else self._augment_synthetic(
+                self._decoded_class_images(class_idx), seed=augment_seeds[class_idx]
+            )
+            for i, class_idx in enumerate(owned_classes)
+        ]
+        batch = torch.cat(images)
+        views = self.pool.views
+        picks = torch.randperm(
+            len(views), generator=self.rel_generator
+        )[: 2 * self.rel_pairs_per_step]
+        pair_losses = []
+        for pair_idx in range(self.rel_pairs_per_step):
+            view_a = views[int(picks[2 * pair_idx])]
+            view_b = views[int(picks[2 * pair_idx + 1])]
+            features_a = self.pool.forward_embed(self.pool.get(view_a), batch)
+            features_b = self.pool.forward_embed(self.pool.get(view_b), batch)
+            pair_losses.append(relational_gram_loss(features_a, features_b))
+        return torch.stack(pair_losses)
+
     @property
     def is_rank0(self) -> bool:
         return self.rank == 0
@@ -783,22 +956,74 @@ class CAPMDistiller:
                                 ]
                             )
                     np_balanced = self._balanced_np_loss(np_raw)
+                    # cls_loss：可选第三项（跨架构分类质心判别）。disabled 时整段
+                    # 跳过，不消耗任何额外 RNG/计算，总损失表达式与此前逐位一致。
+                    if self.cls_loss_enabled:
+                        with nvtx_range("capm.cls_loss"):
+                            cls_raw = torch.stack(
+                                [
+                                    self._cls_class_loss(
+                                        sampled_views[class_idx],
+                                        class_idx,
+                                        augment_seed=augment_seeds[class_idx],
+                                        augmented_images=(
+                                            syn_augs[i]
+                                            if self.np_reuses_dm_augmented
+                                            else None
+                                        ),
+                                    )
+                                    for i, class_idx in enumerate(owned_classes)
+                                ]
+                            )
+                        cls_balanced = self.cls_balancer.apply(cls_raw)
+                    # rel_loss：可选第四项（跨视角关系一致性 / Gram 对齐）。
+                    # disabled 时整段跳过，不消耗任何额外 RNG/计算/通信，
+                    # 总损失表达式与此前逐位一致。
+                    if self.rel_loss_enabled:
+                        with nvtx_range("capm.rel_loss"):
+                            rel_raw = self._rel_pair_losses(
+                                owned_classes, augment_seeds, syn_augs
+                            )
+                        rel_balanced = self.rel_balancer.apply(rel_raw)
                     # 单次反向：梯度与各 loss 逐一 backward 的累加仅差浮点重结合。
+                    total_loss = dm_losses.sum() + self.lambda_np * np_balanced.sum()
+                    if self.cls_loss_enabled:
+                        total_loss = total_loss + self.lambda_cls * cls_balanced.sum()
+                    if self.rel_loss_enabled:
+                        total_loss = total_loss + self.lambda_rel * rel_balanced.sum()
                     with nvtx_range("capm.backward"):
-                        self._backward(
-                            (dm_losses.sum() + self.lambda_np * np_balanced.sum())
-                            / normalizer
-                        )
+                        self._backward(total_loss / normalizer)
                     # 每步一次 D2H 同步取总量（旧实现为每类 3 次 float()）。
-                    dm_total, np_raw_total, np_balanced_total = (
-                        torch.stack(
-                            [dm_losses.sum(), np_raw.sum(), np_balanced.sum()]
-                        )
-                        .detach()
-                        .double()
-                        .cpu()
-                        .tolist()
+                    # 栈内顺序固定为 dm/np_raw/np_balanced（+cls raw/balanced）
+                    # （+rel raw/balanced），disabled 的项不进栈；取值与原逐键
+                    # 解包的浮点结果逐位一致。
+                    totals_tensors = [
+                        dm_losses.sum(),
+                        np_raw.sum(),
+                        np_balanced.sum(),
+                    ]
+                    if self.cls_loss_enabled:
+                        totals_tensors.extend([cls_raw.sum(), cls_balanced.sum()])
+                    if self.rel_loss_enabled:
+                        totals_tensors.extend([rel_raw.sum(), rel_balanced.sum()])
+                    totals = (
+                        torch.stack(totals_tensors).detach().double().cpu().tolist()
                     )
+                    dm_total = totals[0]
+                    np_raw_total = totals[1]
+                    np_balanced_total = totals[2]
+                    cls_raw_total = 0.0
+                    cls_balanced_total = 0.0
+                    rel_raw_total = 0.0
+                    rel_balanced_total = 0.0
+                    cursor = 3
+                    if self.cls_loss_enabled:
+                        cls_raw_total = totals[cursor]
+                        cls_balanced_total = totals[cursor + 1]
+                        cursor += 2
+                    if self.rel_loss_enabled:
+                        rel_raw_total = totals[cursor]
+                        rel_balanced_total = totals[cursor + 1]
                 else:
                     # 该 rank 本轮不拥有任何类（distributed 边缘），仍需参与
                     # all_reduce，反向一个零损失保持梯度张量存在。
@@ -806,21 +1031,50 @@ class CAPMDistiller:
                     dm_total = 0.0
                     np_raw_total = 0.0
                     np_balanced_total = 0.0
+                    cls_raw_total = 0.0
+                    cls_balanced_total = 0.0
+                    rel_raw_total = 0.0
+                    rel_balanced_total = 0.0
                 with nvtx_range("capm.sync"):
-                    dm_total, np_raw_total, np_balanced_total = self._sync_distributed_step(
-                        dm_total,
-                        np_raw_total,
-                        np_balanced_total,
-                    )
+                    # cls/rel 只多同步各自的 raw 总量（供 EMA 与 l_*_raw，语义同
+                    # NP）；balanced 总量是本地日志值：单进程精确，DDP 下记录中
+                    # l_cls/l_rel/loss 的对应部分仅含本 rank 拥有的类。
+                    # rel 的视角对由各 rank 同 seed 的 rel_generator 采样，天然一致。
+                    sync_totals = [dm_total, np_raw_total, np_balanced_total]
+                    if self.cls_loss_enabled:
+                        sync_totals.append(cls_raw_total)
+                    if self.rel_loss_enabled:
+                        sync_totals.append(rel_raw_total)
+                    sync_totals = list(self._sync_distributed_step(*sync_totals))
+                    dm_total, np_raw_total, np_balanced_total = sync_totals[:3]
+                    cursor = 3
+                    if self.cls_loss_enabled:
+                        cls_raw_total = sync_totals[cursor]
+                        cursor += 1
+                    if self.rel_loss_enabled:
+                        rel_raw_total = sync_totals[cursor]
                 with nvtx_range("capm.optimizer_step"):
                     self._optimizer_step()
                 self._update_np_ema(dm_total, np_raw_total)
+                if self.cls_loss_enabled:
+                    # 与 NP 同一约定：类求和总量 / num_classes 得 per-class mean。
+                    self.cls_balancer.update(dm_total, cls_raw_total)
+                if self.rel_loss_enabled:
+                    # rel_balancer 的 num_classes=1（内部除法恒等）：显式除以
+                    # num_classes，dm_ema 与 NP/cls 平衡器同为 per-class DM
+                    # 均值尺度；rel_raw_total 是 pairs_per_step 个 pair 的求和。
+                    self.rel_balancer.update(
+                        dm_total / self.num_classes, rel_raw_total
+                    )
 
+                loss_total = dm_total + self.lambda_np * np_balanced_total
+                if self.cls_loss_enabled:
+                    loss_total += self.lambda_cls * cls_balanced_total
+                if self.rel_loss_enabled:
+                    loss_total += self.lambda_rel * rel_balanced_total
                 record = {
                     "iter": iteration,
-                    "loss": (
-                        dm_total + self.lambda_np * np_balanced_total
-                    ) / normalizer,
+                    "loss": loss_total / normalizer,
                     "l_dm": dm_total / normalizer,
                     "l_np": np_balanced_total / normalizer,
                     "l_np_raw": np_raw_total / normalizer,
@@ -828,6 +1082,16 @@ class CAPMDistiller:
                     "l_centroid_raw": np_raw_total / normalizer,
                     "views": [self.pool.view_name(view) for view in sampled_views],
                 }
+                if self.cls_loss_enabled:
+                    record["l_cls"] = cls_balanced_total / normalizer
+                    record["l_cls_raw"] = cls_raw_total / normalizer
+                    if self.cls_balance_enabled:
+                        record["cls_balance_cls_ema"] = self.cls_balancer.np_ema
+                if self.rel_loss_enabled:
+                    record["l_rel"] = rel_balanced_total / normalizer
+                    record["l_rel_raw"] = rel_raw_total / normalizer
+                    if self.rel_balance_enabled:
+                        record["rel_balance_rel_ema"] = self.rel_balancer.np_ema
                 if self.np_balance_enabled:
                     record.update(
                         {
@@ -839,12 +1103,17 @@ class CAPMDistiller:
                     history.append(record)
                     add_history_record(writer, record, prefix="capm")
                 if self.is_rank0 and (iteration == 1 or iteration % self.log_interval == 0):
-                    print(
+                    log_line = (
                         f"[capm {iteration}/{self.iterations}] "
                         f"loss={record['loss']:.4f} "
                         f"l_dm={record['l_dm']:.4f} "
                         f"l_np={record['l_np']:.4f}"
                     )
+                    if self.cls_loss_enabled:
+                        log_line += f" l_cls={record['l_cls']:.4f}"
+                    if self.rel_loss_enabled:
+                        log_line += f" l_rel={record['l_rel']:.4f}"
+                    print(log_line)
                     if self.np_balance_enabled:
                         print(
                             f"[capm] l_np_raw={record['l_np_raw']:.4f} "
@@ -1251,7 +1520,10 @@ def prepare_pool_and_targets(
 
     # Targets are tied to the frozen pool and reused only when its cache key
     # matches. Parallel CAPM jobs can share a seed, so guard cache creation.
-    with _file_lock(target_cache_path):
+    # DDP 下只能由 rank0 持锁计算：若所有 rank 都抢文件锁，rank!=0 会堵在
+    # flock 上到不了 precompute_targets_rank0_first 内部的 barrier，与持有
+    # 锁、等在 barrier 上的 rank0 互相死锁。
+    if distributed and rank != 0:
         with nvtx_range("capm.precompute_targets"):
             targets = precompute_targets_rank0_first(
                 distributed=distributed,
@@ -1270,6 +1542,26 @@ def prepare_pool_and_targets(
                 hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
                 hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
             )
+    else:
+        with _file_lock(target_cache_path):
+            with nvtx_range("capm.precompute_targets"):
+                targets = precompute_targets_rank0_first(
+                    distributed=distributed,
+                    rank=rank,
+                    pool=pool,
+                    dataset=dst_train,
+                    num_classes=num_classes,
+                    ipc=int(cfg["ipc"]),
+                    batch_size=int(precompute_cfg["batch_size"]),
+                    kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
+                    seed=int(cfg["seed"]),
+                    cache_path=target_cache_path,
+                    dataset_name=cfg["dataset"],
+                    cache_extra=cache_extra,
+                    cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
+                    hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
+                    hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
+                )
     init_medoid_indices = None
     if _init_strategy(cfg) in ("medoid", "cluster"):
         with nvtx_range("capm.initialization_medoids"):

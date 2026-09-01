@@ -1,6 +1,7 @@
 """Losses for Cross-Architecture Prototype Matching."""
 
 import torch
+import torch.nn.functional as F
 
 
 def class_mean_loss(features: torch.Tensor, target_mean: torch.Tensor) -> torch.Tensor:
@@ -260,6 +261,61 @@ def prototype_matching_loss(
     raise ValueError(
         f"unknown prototype matching {matching!r}; expected one of {MATCHING_MODES}"
     )
+
+
+def classification_ce_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+    """Standard cross-entropy on the sampled view's classifier logits."""
+    return F.cross_entropy(logits, labels)
+
+
+def classification_cos_margin_loss(
+    features: torch.Tensor,
+    fc_weight: torch.Tensor,
+    labels: torch.Tensor,
+    margin: float,
+) -> torch.Tensor:
+    """Cosine-margin discrimination against the classifier's class centroids.
+
+    Each row of ``fc_weight`` is the classification centroid of one class in the
+    view's penultimate feature space.  The per-sample penalty is
+    ``relu(margin + max_{c != y} cos(f, w_c) - cos(f, w_y))``: zero once the
+    true-class centroid leads every other centroid by at least ``margin``.
+    """
+    if margin <= 0:
+        raise ValueError("margin must be positive")
+    cosine = F.linear(F.normalize(features, dim=-1), F.normalize(fc_weight, dim=-1))
+    true_cosine = cosine.gather(1, labels.view(-1, 1)).squeeze(1)
+    true_mask = torch.zeros_like(cosine, dtype=torch.bool)
+    true_mask.scatter_(1, labels.view(-1, 1), True)
+    hardest_negative = cosine.masked_fill(true_mask, float("-inf")).max(dim=1).values
+    return torch.relu(margin + hardest_negative - true_cosine).mean()
+
+
+def relational_gram_loss(
+    features_a: torch.Tensor,
+    features_b: torch.Tensor,
+) -> torch.Tensor:
+    """Cross-view relational consistency via Gram-matrix alignment.
+
+    Each [N, d] feature block is L2-normalized row-wise and reduced to its
+    [N, N] cosine-similarity Gram matrix; the loss is the mean squared
+    difference between the two views' Gram matrices.  Embedding dims may
+    differ across views; the sample count N must match and be non-zero.
+    """
+    if features_a.ndim != 2 or features_b.ndim != 2:
+        raise ValueError("relational gram loss requires two-dimensional features")
+    if features_a.shape[0] != features_b.shape[0]:
+        raise ValueError(
+            "relational gram loss requires the same number of samples, got "
+            f"{features_a.shape[0]} and {features_b.shape[0]}"
+        )
+    if features_a.shape[0] == 0:
+        raise ValueError("relational gram loss requires non-empty features")
+    norm_a = F.normalize(features_a, dim=-1)
+    norm_b = F.normalize(features_b, dim=-1)
+    gram_a = norm_a @ norm_a.T
+    gram_b = norm_b @ norm_b.T
+    return (gram_a - gram_b).square().mean()
 
 
 class EmaTanhBalancer:

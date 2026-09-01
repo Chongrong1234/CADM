@@ -1,0 +1,111 @@
+# DM-first CAPM canonical recipe（HDBSCAN greedy λ=1，严格无增强）：
+# DM + auxiliary teacher-pool prototype term。教师池沿用未增强训练的
+# embedders_official / target_archs_official（与 capm 工程共享符号链接），
+# 聚类与原型缓存签名不含任何增强开关，目标只由真实数据决定，与 capm 共享缓存。
+# 变体：在 clsmargin 基（DM+NP+cls_loss[cos_margin, margin=0.2]）上再开启第四项
+# rel_loss（跨视角关系一致性 / Gram 对齐），DM+NP+CLS+REL 四项，λ 全为 1.0。
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet3IN
+init: cluster
+optimizer: adam
+loss_reduction: sum
+lambda_np: 1.0
+prototype_matching: greedy
+
+np_balance:
+  enabled: true
+  mode: ema_tanh
+  ema_decay: 0.99
+  cap_multiplier: 3.0
+  eps: 1.0e-8
+
+cls_loss:
+  enabled: true
+  mode: cos_margin
+  lambda_cls: 1.0
+  margin: 0.2
+  normalize_features: true  # cos_margin 内部已归一化，此键无实际作用，仅为语义统一
+  balance:
+    enabled: true
+    mode: ema_tanh
+    ema_decay: 0.99
+    cap_multiplier: 3.0
+    eps: 1.0e-8
+
+rel_loss:
+  enabled: true
+  lambda_rel: 1.0
+  pairs_per_step: 1
+  balance:
+    enabled: true
+    mode: ema_tanh
+    ema_decay: 0.99
+    cap_multiplier: 3.0
+    eps: 1.0e-8
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform
+    alpha: 0.0
+    floor: 0.0
+
+# Cluster-center init: per-class clusters in the well-trained eval arch's
+# (ConvNet3IN epoch200) embedding space; each synthetic image starts at the
+# medoid of a uniformly sampled (with replacement) cluster center.
+# HDBSCAN clustering is deterministic: one cache shared by all pipeline seeds.
+initialization:
+  target_arch: ConvNet3IN
+  target_checkpoint_epoch: 200
+  ckpt_dir: checkpoints/target_archs_official
+  cache_path: checkpoints/cache/{dataset}_init_{target_arch}_epoch{target_checkpoint_epoch}_hdbscan_v1.pt
+
+distill:
+  iterations: 20000
+  image_lr: 0.01  # Adam per-coordinate step (SGD recipe used 1.0)
+  batch_real_per_class: 256
+  log_interval: 100
+  save_interval: 2000
+
+embedder_train:
+  epochs: 200
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 256
+  print_freq: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  print_freq: 50
+  workers: 0
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  cluster_method: hdbscan
+  hdbscan_min_cluster_size: 25
+  hdbscan_min_samples: 5
+  cache_path: checkpoints/cache/{dataset}_hdbscan_prototypes_v1_seed{seed}.pt
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

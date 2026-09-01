@@ -31,6 +31,35 @@ np_balance:
   cap_multiplier: 3.0
   eps: 1.0e-8
 
+# 可选第三项：跨架构分类质心判别损失（采样视角 fc 行向量即分类质心）。
+# 默认关闭；关闭时蒸馏行为与无此特性时逐位一致（不消耗额外 RNG/通信）。
+cls_loss:
+  enabled: false
+  mode: ce            # ce | cos_margin
+  lambda_cls: 1.0
+  margin: 0.2         # 仅 cos_margin 使用
+  normalize_features: false  # 仅 ce：true 时先 L2 归一化 raw 特征再过 fc；cos_margin 天然归一化，此键无作用
+  balance:
+    enabled: true
+    mode: ema_tanh
+    ema_decay: 0.99
+    cap_multiplier: 3.0
+    eps: 1.0e-8
+
+# 可选第四项：跨视角关系一致性损失（Gram 对齐）——同一批增强合成图在任意两个
+# 教师视角下的两两余弦相似度矩阵逐元素对齐。默认关闭；关闭时蒸馏行为与无此
+# 特性时逐位一致（不消耗额外 RNG/通信）。
+rel_loss:
+  enabled: false
+  lambda_rel: 1.0
+  pairs_per_step: 1   # 每步无放回采样的互异视角对数（需 2*pairs_per_step <= 视角数）
+  balance:
+    enabled: true
+    mode: ema_tanh
+    ema_decay: 0.99
+    cap_multiplier: 3.0
+    eps: 1.0e-8
+
 pool:
   archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
   checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
