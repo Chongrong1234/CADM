@@ -20,6 +20,7 @@ from .common import (
     normalized_clamp_bounds,
     real_batch_per_class,
 )
+from .dm_core import feature_mean_matching_loss
 from .gradient_matching import SiameseDiffAugment
 from .idc import MultiFormation
 
@@ -60,6 +61,9 @@ class RandomFeatureDistiller(BaseDistiller):
         self.channel = int(info["channel"])
         self.num_classes = int(info["num_classes"])
         self.im_size = tuple(info["im_size"])
+        self.image_min, self.image_max = normalized_clamp_bounds(
+            info.get("mean"), info.get("std"), self.device
+        )
         self.ipc = int(self.cfg["ipc"])
         self.dcfg = self.cfg["distill"]
         self.generator = torch.Generator().manual_seed(int(self.cfg.get("seed", 0)))
@@ -87,7 +91,11 @@ class RandomFeatureDistiller(BaseDistiller):
     def _new_network(self) -> nn.Module:
         net = get_net(
             self.cfg["model"], self.channel, self.num_classes, self.im_size
-        ).to(self.device).eval()
+        # The released DM loop calls ``net.train()`` after construction.  For
+        # ConvNet3IN this has no stochastic state effect, but preserving the
+        # mode is part of the official contract (and matters for BN/Dropout
+        # variants).
+        ).to(self.device).train()
         net.requires_grad_(False)
         return net
 
@@ -150,39 +158,36 @@ class RandomFeatureDistiller(BaseDistiller):
         labels: torch.Tensor,
         real_by_class,
     ) -> torch.Tensor:
-        # 逐类增强的采样顺序与随机流和旧实现完全一致；真实/合成两路前向各
-        # 合并为一次批量卷积，再在各类对应的特征切片上算 feature_loss。
-        # 与逐类前向的唯一差异是卷积核在不同 batch 形状下的浮点重结合误差。
-        real_augs: list[torch.Tensor] = []
-        syn_augs: list[torch.Tensor] = []
-        class_slices: list[tuple[int, int, int, int]] = []
-        real_offset = 0
-        syn_offset = 0
+        # Match Algorithm 1 and the released DM code literally: each class gets
+        # its own Siamese augmentation draw and its own real/synthetic forward.
+        # Concatenating classes is mathematically equivalent for ConvNet3IN but
+        # changes kernel batch shapes and therefore is not the strict baseline.
+        total = images.new_zeros(())
         for class_idx in range(self.num_classes):
             real = real_by_class[class_idx].to(self.device)
             synthetic = images[labels == class_idx]
-            real, synthetic = self._augment_pair(real, synthetic)
-            real_augs.append(real)
-            syn_augs.append(synthetic)
-            class_slices.append(
-                (
-                    real_offset,
-                    real_offset + real.shape[0],
-                    syn_offset,
-                    syn_offset + synthetic.shape[0],
-                )
-            )
-            real_offset += real.shape[0]
-            syn_offset += synthetic.shape[0]
-        real_features = EmbedderPool.forward_embed(net, torch.cat(real_augs)).detach()
-        syn_features = EmbedderPool.forward_embed(net, torch.cat(syn_augs))
-        total = images.new_zeros(())
-        for real_start, real_end, syn_start, syn_end in class_slices:
-            total = total + self.feature_loss(
-                real_features[real_start:real_end],
-                syn_features[syn_start:syn_end],
-            )
+            class_loss, _ = self._classwise_loss_with_view(net, real, synthetic)
+            total = total + class_loss
         return total / self.num_classes if self.loss_reduction == "mean" else total
+
+    def _classwise_loss_with_view(
+        self,
+        net: nn.Module,
+        real_images: torch.Tensor,
+        synthetic_images: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute one class loss while preserving subclass feature losses.
+
+        DM overrides ``feature_loss`` with the shared squared-mean-matching
+        core; M3D and other registered random-feature methods intentionally
+        provide different feature losses and must not be silently rewritten.
+        """
+        real_augmented, synthetic_augmented = self._augment_pair(
+            real_images, synthetic_images
+        )
+        real_features = EmbedderPool.forward_embed(net, real_augmented).detach()
+        synthetic_features = EmbedderPool.forward_embed(net, synthetic_augmented)
+        return self.feature_loss(real_features, synthetic_features), synthetic_augmented
 
     def distill(self):
         images, labels = init_syn_from_real(
@@ -214,6 +219,7 @@ class RandomFeatureDistiller(BaseDistiller):
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
                 device=self.device,
+                replacement=False,
             )
             image_optimizer.zero_grad(set_to_none=True)
             self._np_aug_syn = []
@@ -227,6 +233,11 @@ class RandomFeatureDistiller(BaseDistiller):
             with nvtx_range(f"{self.method_name}.backward"):
                 loss.backward()
             self._opt_step(image_optimizer)
+            if self.image_min is not None and self.image_max is not None:
+                with torch.no_grad():
+                    images.copy_(
+                        clamp_to_valid_range(images, self.image_min, self.image_max)
+                    )
             if self.np_reg is not None:
                 # finish_step expects the main-loss total summed over classes.
                 if self.loss_reduction == "mean":
@@ -246,8 +257,9 @@ class RandomFeatureDistiller(BaseDistiller):
             for iteration, value in enumerate(loss_values, start=1)
         ]
 
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": images.detach().cpu(),
             "labels": labels.detach().cpu(),
@@ -264,7 +276,7 @@ class DM(RandomFeatureDistiller):
 
     @staticmethod
     def feature_loss(real: torch.Tensor, synthetic: torch.Tensor) -> torch.Tensor:
-        return (real.mean(dim=0) - synthetic.mean(dim=0)).pow(2).sum()
+        return feature_mean_matching_loss(real, synthetic)
 
 
 @register_method("dm_pool_oracle_centroid", "distiller")
@@ -283,6 +295,16 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
         super().__init__(args, dst_train, dst_test, device, dist_ctx=dist_ctx)
         info = self.cfg["dataset_info"]
         pool_cfg = self.cfg["pool"]
+        # Pool construction initializes networks and therefore consumes the
+        # process-global RNG.  Restore both RNG domains after building the
+        # frozen teacher/cache so lambda=0 uses the same random-network stream
+        # as the plain DM runner.
+        cpu_rng_state = torch.get_rng_state()
+        cuda_rng_state = (
+            torch.cuda.get_rng_state_all()
+            if torch.device(self.device).type == "cuda"
+            else None
+        )
         self.pool = EmbedderPool(
             archs=pool_cfg["archs"],
             checkpoint_epochs=pool_cfg["checkpoint_epochs"],
@@ -337,6 +359,9 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
             cache_path=centroid_cache,
             dataset_name=self.cfg["dataset"],
         )
+        torch.set_rng_state(cpu_rng_state)
+        if cuda_rng_state is not None:
+            torch.cuda.set_rng_state_all(cuda_rng_state)
         oracle_cfg = self.cfg["oracle_centroid"]
         if str(oracle_cfg["source"]) != "test":
             raise ValueError("dm_pool_oracle_centroid currently supports source='test' only")
@@ -362,6 +387,11 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
         self.image_min, self.image_max = normalized_clamp_bounds(
             info.get("mean"), info.get("std"), self.device
         )
+        diagnostics_cfg = self.cfg.get("diagnostics", {})
+        self.diagnostics_enabled = bool(diagnostics_cfg.get("enabled", False))
+        self.diagnostics_interval = int(diagnostics_cfg.get("interval", 1000))
+        if self.diagnostics_enabled and self.diagnostics_interval < 1:
+            raise ValueError("diagnostics.interval must be positive")
 
     @staticmethod
     def _dm_loss(real_features: torch.Tensor, synthetic_features: torch.Tensor) -> torch.Tensor:
@@ -406,6 +436,7 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
         # pool_generator 不分流，各 rank 采样同一组视角，保持 loss 结构一致。
         self._shard_generator(self.generator)
         history = []
+        diagnostic_records = []
         for iteration in range(1, int(self.dcfg["iterations"]) + 1):
             net = self._new_network()
             real_by_class = real_batch_per_class(
@@ -414,6 +445,7 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                 int(self.dcfg["batch_real_per_class"]),
                 generator=self.generator,
                 device=self.device,
+                replacement=False,
             )
             sampled_views = self.pool.sample_views(
                 self.num_classes,
@@ -423,17 +455,49 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
             image_optimizer.zero_grad(set_to_none=True)
             train_total = self._pool_images.new_zeros(())
             centroid_total = self._pool_images.new_zeros(())
+            class_centroid_losses = []
+            real_augs = []
+            synthetic_augs = []
+            class_slices = []
+            real_offset = 0
+            synthetic_offset = 0
             with nvtx_range(f"{self.method_name}.loss"), self._autocast():
                 for class_idx, view in enumerate(sampled_views):
                     real_images = real_by_class[class_idx]
                     synthetic = self._pool_images[class_idx * self.ipc:(class_idx + 1) * self.ipc]
                     real_images, synthetic = self._augment_pair(real_images, synthetic)
-                    train_features = EmbedderPool.forward_embed(net, real_images).detach()
-                    synthetic_features = EmbedderPool.forward_embed(net, synthetic)
-                    train_total = train_total + self._dm_loss(train_features, synthetic_features)
-                    centroid_total = centroid_total + self._pool_centroid_loss(
+                    real_augs.append(real_images)
+                    synthetic_augs.append(synthetic)
+                    class_slices.append(
+                        (
+                            real_offset,
+                            real_offset + real_images.shape[0],
+                            synthetic_offset,
+                            synthetic_offset + synthetic.shape[0],
+                        )
+                    )
+                    real_offset += real_images.shape[0]
+                    synthetic_offset += synthetic.shape[0]
+                # Keep the DM branch bit-for-bit aligned with RandomFeatureDistiller:
+                # concatenate all classes and perform one real/synthetic forward.
+                train_features = EmbedderPool.forward_embed(
+                    net, torch.cat(real_augs)
+                ).detach()
+                synthetic_features = EmbedderPool.forward_embed(
+                    net, torch.cat(synthetic_augs)
+                )
+                for real_start, real_end, synthetic_start, synthetic_end in class_slices:
+                    train_total = train_total + self._dm_loss(
+                        train_features[real_start:real_end],
+                        synthetic_features[synthetic_start:synthetic_end],
+                    )
+                for class_idx, view in enumerate(sampled_views):
+                    synthetic = synthetic_augs[class_idx]
+                    class_centroid_loss = self._pool_centroid_loss(
                         view, class_idx, synthetic
                     )
+                    centroid_total = centroid_total + class_centroid_loss
+                    class_centroid_losses.append(class_centroid_loss)
                 normalizer = self.num_classes if self.loss_reduction == "mean" else 1.0
                 loss = (train_total + self.oracle_lambda * centroid_total) / normalizer
             # 单次同步取齐三个标量；isfinite 守护改为各 rank 一致的全局判断，
@@ -460,6 +524,46 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                     "skipped_nonfinite": True,
                 })
                 continue
+            if self.diagnostics_enabled and (
+                iteration == 1 or iteration % self.diagnostics_interval == 0
+            ):
+                # Measure both component gradients on the same graph before the
+                # actual optimizer backward.  The update below still uses only
+                # ``loss`` and is therefore unchanged by diagnostics.
+                dm_component = train_total / normalizer
+                oracle_component = centroid_total / normalizer
+                dm_gradient = torch.autograd.grad(
+                    dm_component,
+                    self._pool_images,
+                    retain_graph=True,
+                )[0]
+                oracle_gradient = torch.autograd.grad(
+                    oracle_component,
+                    self._pool_images,
+                    retain_graph=True,
+                )[0]
+                dm_norm = torch.linalg.vector_norm(dm_gradient)
+                oracle_norm = torch.linalg.vector_norm(oracle_gradient)
+                denominator = dm_norm * oracle_norm
+                if float(denominator.detach()) > 0.0:
+                    cosine = (dm_gradient * oracle_gradient).sum() / denominator
+                else:
+                    cosine = dm_norm.new_zeros(())
+                diagnostic_records.append(
+                    {
+                        "iter": iteration,
+                        "dm_grad_norm": float(dm_norm.detach().cpu()),
+                        "oracle_grad_norm": float(oracle_norm.detach().cpu()),
+                        "weighted_oracle_grad_norm": float(
+                            (abs(self.oracle_lambda) * oracle_norm).detach().cpu()
+                        ),
+                        "grad_cosine": float(cosine.detach().cpu()),
+                        "centroid_class_errors": [
+                            float(value.detach().cpu())
+                            for value in class_centroid_losses
+                        ],
+                    }
+                )
             with nvtx_range(f"{self.method_name}.backward"):
                 loss.backward()
             self._opt_step(image_optimizer)
@@ -490,6 +594,18 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
         if self._is_main:
             with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
                 json.dump(history, file, ensure_ascii=False, indent=1)
+            if self.diagnostics_enabled:
+                with open(self.out_dir / "diagnostics.json", "w", encoding="utf-8") as file:
+                    json.dump(
+                        {
+                            "oracle_lambda": self.oracle_lambda,
+                            "loss_reduction": self.pool_loss_reduction,
+                            "records": diagnostic_records,
+                        },
+                        file,
+                        ensure_ascii=False,
+                        indent=1,
+                    )
         return {
             "images": self._pool_images.detach().cpu(),
             "labels": labels.detach().cpu(),
@@ -502,6 +618,7 @@ class DMPoolOracleCentroid(RandomFeatureDistiller):
                 "oracle_lambda": self.oracle_lambda,
                 "pool_archs": list(self.pool.arch_names),
                 "pool_checkpoint_epochs": list(self.pool.checkpoint_epochs),
+                "diagnostics_enabled": self.diagnostics_enabled,
             },
         }
 
@@ -635,8 +752,9 @@ class M3D(RandomFeatureDistiller):
             {"iter": iteration, "loss": value / self.num_classes}
             for iteration, value in enumerate(loss_values, start=1)
         ]
-        with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
-            json.dump(history, file, ensure_ascii=False, indent=1)
+        if self._is_main:
+            with open(self.out_dir / "history.json", "w", encoding="utf-8") as file:
+                json.dump(history, file, ensure_ascii=False, indent=1)
         return {
             "images": output_images.detach().cpu(),
             "labels": output_labels.detach().cpu(),

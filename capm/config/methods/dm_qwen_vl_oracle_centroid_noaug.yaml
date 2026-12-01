@@ -1,0 +1,57 @@
+# Official DM algorithm with all image augmentation disabled, plus Qwen Oracle.
+dataset: CIFAR10
+data_path: /mnt/data2/dynasty/CADM_data
+normalization: dm_official
+seed: 42
+run_tag: qwen_oracle_noaug_l100
+
+ipc: 10
+model: ConvNet3IN
+init: real
+image_momentum: 0.5
+dsa: false
+diffaug_impl: official
+loss_reduction: sum
+
+qwen_oracle:
+  model_id: Qwen/Qwen3-VL-Embedding-8B
+  model_path: /mnt/data2/dynasty/foundation_models/Qwen3-VL-Embedding-8B
+  revision: 2c4565515e0f265c6511776e7193b22c0968ddc7
+  instruction: Represent the user's input.
+  output_dim: 4096
+  centroid_algorithm_version: l2norm_image_mean_l2norm_v1
+  max_length: 8192
+  image_min_pixels: 4096
+  image_max_pixels: 1843200
+  lambda: 1.0
+  loss_reduction: mean
+  syn_batch_size: 10
+  test_batch_size: 10
+  test_centroid_cache: /mnt/data2/dynasty/CADM_checkpoints/cache/CIFAR10_qwen3vl_embedding8b_test_centroids_v3.pt
+  require_precomputed_cache: true
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256
+  log_interval: 100
+  diagnostics_interval: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: dm_official
+  augment_train: false
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

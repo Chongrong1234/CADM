@@ -1,5 +1,81 @@
 # CADM/CAPM Final Handoff
 
+## 无增强 DM + Qwen Oracle 正式实验已启动（2026-11-23）
+
+- SSH 会话端口 `61034`；只使用物理 GPU1 RTX 3090，不触碰已被他人占用的 GPU0。
+- 实验代码：`/mnt/data2/work/wangchao/CADM_qwen_noaug_20261123/capm`。
+- tmux：`qwen_noaug_formal_gpu1_20261123`。
+- 结果根目录：`/mnt/data2/work/wangchao/CADM_runs/formal_qwen_oracle_noaug_20261123_gpu1`。
+- 方法：`dm_qwen_vl_oracle_centroid_noaug`；DM 主项保持官方逐类算法，
+  强制 `dsa=false`、`eval.augment_train=false`，Qwen 使用完整 CIFAR-10 test
+  分类质心。
+- 队列顺序：`lambda={5.0,1.0,0.2}`，每组 seeds `{42,43,44}`，每 seed 独立
+  20,000-step 蒸馏 + ConvNet3IN 单次评测。
+- 基线口径：严格无增强 DM `41.93±1.08`（TRIAL_LOG 中的有效旧结果）。
+- 验证：服务器 pytest `183 passed, 3 skipped`；Qwen adapter 像素最大误差
+  `1.19e-7`、最小 embedding cosine `0.999087`；10-step 反传/缓存/图像边界门禁
+  全部通过。
+- 数值提醒：`lambda=1` 首步 Qwen/DM 加权梯度比仅 `2.07e-5`；本轮不
+  修改用户指定的 lambda 网格，结果解释时必须保留该诊断。
+
+## 正式 Qwen Oracle 已转移至 GPU1（2026-11-21）
+
+- 新 SSH 会话端口 `61034` 映射 `CUDA_VISIBLE_DEVICES=1`；当前使用物理 GPU1 RTX 3090。
+- tmux `qwen_formal_gpu1_20261121`：按 λ=5.0、1.0、0.2 顺序执行，每组 seeds 42/43/44。
+- 新结果根目录：`/mnt/data2/work/wangchao/CADM_runs/formal_qwen_oracle_20261121_gpu1`。
+- 已通过 gate 的 v3b cache 与前次相同；本次首个 λ=5 seed42 已启动，首步 loss `282.166321`。
+- 前次 GPU0/GPU1 暂停运行未留下 artifact/eval，不能计入结果。
+
+## 正式 Qwen Oracle 队列已暂停（2026-11-21）
+
+- SSH 会话：`gpu-server-1`，当前通过端口 61033；GPU0/GPU1 均为 RTX 3090。
+- tmux `qwen_formal_l500_20261121`：GPU0，λ=5.0，seeds 42/43/44 顺序执行。
+- tmux `qwen_formal_l100_20261121`：GPU1，λ=1.0，seeds 42/43/44 顺序执行。
+- 已向两个训练 session 和 watcher 发送 Ctrl-C，并清理对应 tmux session；两张 GPU 已释放。
+- 结果根目录：`/mnt/data2/work/wangchao/CADM_runs/formal_qwen_oracle_20261121`。
+- 三组共享已通过 provenance gate 的 `v3b` Qwen test-centroid cache；当前只记录运行状态，
+  尚未产生可汇报的正式准确率结果。
+- 本次暂停前 λ=5.0 日志到 `300/20000`（loss `59.65`），λ=1.0 日志到 `100/20000`；
+  未生成 artifact 或评测 JSON，因此不计入正式结果。
+
+## 预正式实验审查（2026-11-18，历史记录）
+
+- 当前连接的是 `gpu-server-1` 的 GPU0；本轮检查使用隔离目录
+  `/mnt/data2/work/wangchao/CADM_qwen_preflight_20261118`，没有写入正式
+  `CADM_logs/results/checkpoints` 产物。
+- DM 官方契约、Qwen adapter、Qwen 测试集质心缓存和短程反向传播预检均已完成。
+  远端全量测试为 `181 passed, 3 skipped`（672 warnings，均为既有依赖/环境警告）。
+- Qwen adapter parity：像素最大误差 `1.19e-7`，最小 embedding cosine `0.999087`；
+  CUDA 一步峰值约 `16.9 GB`，100 步约 `318 s / 18.3 GB`。
+- 当前隔离缓存为 schema-3、最终 adapter provenance 对应的 `v3b` 缓存；正式运行前
+  仍需在正式缓存目录重新预计算/确认同一 provenance，不能直接复用旧 v3 缓存。
+- 正式队列脚本默认路径已从旧 `v2` 修正为 `v3`，并在启动循环前校验 schema、模型/版本、
+  归一化质心、类计数、dataset fingerprint 和 adapter provenance 的基本完整性；方法构造
+  时仍会执行完整数据 fingerprint/provenance 校验。
+- 当前 SSH 用户 `wangchao` 对 `/mnt/data2/dynasty/CADM_checkpoints/cache` 无写权限；尝试
+  预计算 canonical `v3` 在创建 lock 文件时即失败，未改动旧 `v1`。正式运行应显式指定
+  已通过 gate 的隔离 `v3b` cache，并把日志/结果写入 `wangchao` 可写的实验目录，或由
+  有权限的账号单独预计算 canonical `v3` 后再启动。
+- `precompute_qwen_test_centroids.py` 已增加 cache 目录可写性前置检查，今后会在加载 8B
+  模型前直接给出上述权限错误。
+- 正式队列的完整环境变量、tmux 命令和 λ group 划分见
+  `docs/DM_QWEN_FORMAL_LAUNCH.md`；该清单不会自动启动训练。
+- 100 步预检中 Qwen 加权梯度与 DM 梯度比约 `1.48e-4`（首步约 `2.05e-5`），
+  因此 Qwen 项当前是极弱辅助项；这不是失败，但正式结果解释必须保留该诊断。
+- 结论：代码和预检尚未发现阻塞性错误；正式 20k 更新、3 seed、λ={5,1,0.2}
+  队列尚未启动，需在用户确认后按 tmux 协议启动。
+
+## gpu-server-1 接续快照（2026-10-16）
+
+- 项目目录：`/home/dynasty/CADM`，分支 `main`，`origin=https://github.com/Chongrong1234/CADM`。
+- 解释器：`/home/dynasty/.conda/envs/cadm_py312/bin/python`（Python 3.12.15，PyTorch 2.3.0+cu121，CUDA 可用）。
+- 运行环境：先 `source capm/REMOTE_ENV.sh`；数据根目录为 `/mnt/data2/dynasty/CADM_data`。
+- 产物目录：`/mnt/data2/dynasty/CADM_checkpoints`、`/mnt/data2/dynasty/CADM_logs`、`/mnt/data2/dynasty/CADM_results`，项目内 `checkpoints/logs/results` 为对应符号链接。
+- GPU：启动前用队列脚本的 `GPU=auto`（或 `GPU=all`）检查空闲状态；不固定只用 0/1。
+- 当前阻塞：远端目前只有真实 SVHN 文件，尚未放入 CIFAR 数据、CAPM teacher/target checkpoints 和官方 cache；按工程红线不得生成替代资产，正式 3-seed 队列尚未启动。
+- 代码修复：prototype/test-centroid cache 已加跨进程锁和原子替换；固定 HDBSCAN cache 去除 seed；DM/M3D history 仅 rank0 写；所有 image distiller 更新后钳制；NCFM CPU buffer 不再强制 pinned memory；数据 loader 不再自动联网下载。
+- 验证状态：远端全量 pytest 为 `154 passed, 9 skipped`（SVHN 已加载，其余缺失数据按预期跳过）；CPU/CUDA model smoke 通过，CAPM/分布式测试 `16 passed, 1 skipped`。资产补齐后必须重新跑全量 163 项、CPU/CUDA smoke 和双卡 DDP smoke，再开 tmux 正式队列。
+
 Snapshot: 2026-08-18T17:13:54Z
 
 ## Current Goal

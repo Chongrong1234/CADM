@@ -74,13 +74,32 @@ def real_batch_per_class(
     generator: Optional[torch.Generator] = None,
     device=None,
     use_cache: bool = True,
+    replacement: bool = True,
 ) -> Dict[int, torch.Tensor]:
-    """每类采样 batch_size 张真实图（不足有放回），返回 {c: images[bs,C,H,W]}。"""
+    """每类采样 ``batch_size`` 张真实图。
+
+    ``replacement=False`` 对应官方 DM ``permutation(... )[:n]`` 的无放回
+    采样；样本不足时直接失败，不静默改变 batch 大小或采样分布。
+    其他方法的历史语义默认保持有放回。
+    """
+    if batch_size <= 0:
+        raise ValueError("batch_size must be positive")
+
+    def sample_indices(count: int) -> torch.Tensor:
+        if replacement:
+            return torch.randint(count, (batch_size,), generator=generator)
+        if batch_size > count:
+            raise ValueError(
+                "without-replacement sampling requires batch_size <= class size: "
+                f"batch_size={batch_size}, class_size={count}"
+            )
+        return torch.randperm(count, generator=generator)[:batch_size]
+
     if use_cache:
         class_tensors = class_tensor_cache(dst_train, num_classes, device=device)
         out: Dict[int, torch.Tensor] = {}
         for c, images in enumerate(class_tensors):
-            pick = torch.randint(images.shape[0], (batch_size,), generator=generator)
+            pick = sample_indices(images.shape[0])
             if images.device.type != "cpu":
                 pick = pick.to(images.device, non_blocking=True)
             out[c] = images.index_select(0, pick)
@@ -92,7 +111,7 @@ def real_batch_per_class(
         idx = torch.nonzero(targets == c).flatten()
         if len(idx) == 0:
             raise ValueError(f"类别 {c} 在训练集中没有样本")
-        pick = idx[torch.randint(len(idx), (batch_size,), generator=generator)]
+        pick = idx[sample_indices(len(idx))]
         out[c] = torch.stack([dst_train[int(i)][0] for i in pick])
     return out
 

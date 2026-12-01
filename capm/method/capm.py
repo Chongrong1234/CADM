@@ -5,11 +5,9 @@ embedder pool / targets / 初始化 medoids），供 scripts/run_capm.py（DDP �
 与注册适配器 CAPM（单进程，统一 registry）共用。
 """
 
-import fcntl
 import json
 import os
 import time
-from contextlib import contextmanager
 from typing import Any, Dict, List, Tuple
 
 import torch
@@ -45,6 +43,7 @@ from .common import (
     normalized_clamp_bounds,
     real_batch_per_class,
 )
+from .dm_core import classwise_mean_matching_loss, feature_mean_matching_loss
 from .gradient_matching import SiameseDiffAugment
 from .idc import MultiFormation
 
@@ -478,7 +477,10 @@ class CAPMDistiller:
                 self.channel,
                 self.num_classes,
                 self.im_size,
-            ).to(self.device).eval()
+            # Match the released DM loop's explicit ``net.train()`` mode for
+            # the shared first term.  ConvNet3IN is mode-invariant, while this
+            # remains correct for any BN/Dropout ablation.
+            ).to(self.device).train()
         net.requires_grad_(False)
         return net
 
@@ -565,7 +567,7 @@ class CAPMDistiller:
         real_features: torch.Tensor,
         synthetic_features: torch.Tensor,
     ) -> torch.Tensor:
-        return (real_features.mean(dim=0) - synthetic_features.mean(dim=0)).pow(2).sum()
+        return feature_mean_matching_loss(real_features, synthetic_features)
 
     def _dm_class_loss(
         self,
@@ -574,16 +576,28 @@ class CAPMDistiller:
         real_images: torch.Tensor,
         augment_seed: int | None,
     ) -> torch.Tensor:
-        start = class_idx * self.ipc
+        loss, _ = self._dm_class_loss_with_view(
+            net, class_idx, real_images, augment_seed
+        )
+        return loss
+
+    def _dm_class_loss_with_view(
+        self,
+        net: nn.Module,
+        class_idx: int,
+        real_images: torch.Tensor,
+        augment_seed: int | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         synthetic_images = self._decoded_class_images(class_idx)
-        real_images, synthetic_images = self._augment_pair(
+        return classwise_mean_matching_loss(
+            net,
             real_images.to(self.device),
             synthetic_images,
-            seed=augment_seed,
+            augment_pair=lambda real, synthetic: self._augment_pair(
+                real, synthetic, seed=augment_seed
+            ),
+            embed=self.pool.forward_embed,
         )
-        real_features = self.pool.forward_embed(net, real_images).detach()
-        synthetic_features = self.pool.forward_embed(net, synthetic_images)
-        return self._dm_feature_loss(real_features, synthetic_features)
 
     def _dm_losses_batched(
         self,
@@ -592,40 +606,29 @@ class CAPMDistiller:
         real_by_class: Dict[int, torch.Tensor],
         augment_seeds: List,
     ) -> tuple[torch.Tensor, List[torch.Tensor]]:
-        """各类 DM loss（[len(owned_classes)]），真实/合成两路前向各合并为一次。
+        """Return per-class official-DM losses and their augmented synthetic views.
 
-        返回 ``(losses, syn_augs)``：``syn_augs`` 是各类增强后的合成图。
-        official DiffAugment（或无增强）下它与 ``_augment_synthetic`` 同 seed
-        重算的结果逐位一致，NP 分支直接复用，省掉每类一遍重复的增强计算。
-
-        增强仍按类用各自的 seed 逐类施加（采样到的变换与逐类循环完全一致），
-        前向在拼接后的大 batch 上跑一次，逐类损失在对应特征切片上用不变的
-        ``_dm_feature_loss`` 计算——与逐类循环的唯一差异是卷积/矩阵核在
-        不同 batch 形状下的浮点重结合误差。
+        The historic method name is retained for its callers, but this path must
+        execute real and synthetic forwards separately for every class.  That is
+        the computation in Algorithm 1; concatenating classes into a larger
+        batch is intentionally not used as a substitute.  ``syn_augs`` reuses
+        exactly the Siamese-DiffAugment synthetic view that produced each DM
+        loss, so the NP branch does not sample a second transformation.
         """
-        real_augs: List[torch.Tensor] = []
-        syn_augs: List[torch.Tensor] = []
-        for class_idx in owned_classes:
-            real_images, synthetic_images = self._augment_pair(
-                real_by_class[class_idx].to(self.device),
-                self._decoded_class_images(class_idx),
-                seed=augment_seeds[class_idx],
+        # Historical method name is retained for callers, but production now
+        # executes the official per-class forwards rather than concatenating
+        # classes into one batch.
+        results = [
+            self._dm_class_loss_with_view(
+                net,
+                class_idx,
+                real_by_class[class_idx],
+                augment_seeds[class_idx],
             )
-            real_augs.append(real_images)
-            syn_augs.append(synthetic_images)
-        real_features = self.pool.forward_embed(net, torch.cat(real_augs)).detach()
-        synthetic_features = self.pool.forward_embed(net, torch.cat(syn_augs))
-        batch_real = int(real_augs[0].shape[0])
-        losses = [
-            self._dm_feature_loss(
-                real_features[i * batch_real:(i + 1) * batch_real],
-                synthetic_features[
-                    i * self.effective_ipc : (i + 1) * self.effective_ipc
-                ],
-            )
-            for i in range(len(owned_classes))
+            for class_idx in owned_classes
         ]
-        return torch.stack(losses), syn_augs
+        losses, syn_augs = zip(*results)
+        return torch.stack(losses), list(syn_augs)
 
     def _centroid_class_features(
         self,
@@ -902,6 +905,7 @@ class CAPMDistiller:
                         self.batch_real_per_class,
                         generator=self.dm_generator,
                         device=self.device,
+                        replacement=False,
                     )
                 with nvtx_range("capm.sample_views"):
                     sampled_views = self.pool.sample_views(
@@ -1460,18 +1464,6 @@ def _format_cache_path(template: str, cfg: dict, extra: dict | None = None) -> s
     return template.format(**values)
 
 
-@contextmanager
-def _file_lock(path: str):
-    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
-    lock_path = path + ".lock"
-    with open(lock_path, "w", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
-
-
 def _init_strategy(cfg: dict) -> str:
     return str(cfg.get("init", "medoid" if "initialization" in cfg else "real"))
 
@@ -1543,25 +1535,24 @@ def prepare_pool_and_targets(
                 hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
             )
     else:
-        with _file_lock(target_cache_path):
-            with nvtx_range("capm.precompute_targets"):
-                targets = precompute_targets_rank0_first(
-                    distributed=distributed,
-                    rank=rank,
-                    pool=pool,
-                    dataset=dst_train,
-                    num_classes=num_classes,
-                    ipc=int(cfg["ipc"]),
-                    batch_size=int(precompute_cfg["batch_size"]),
-                    kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
-                    seed=int(cfg["seed"]),
-                    cache_path=target_cache_path,
-                    dataset_name=cfg["dataset"],
-                    cache_extra=cache_extra,
-                    cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
-                    hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
-                    hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
-                )
+        with nvtx_range("capm.precompute_targets"):
+            targets = precompute_targets_rank0_first(
+                distributed=distributed,
+                rank=rank,
+                pool=pool,
+                dataset=dst_train,
+                num_classes=num_classes,
+                ipc=int(cfg["ipc"]),
+                batch_size=int(precompute_cfg["batch_size"]),
+                kmeans_iterations=int(precompute_cfg["kmeans_iterations"]),
+                seed=int(cfg["seed"]),
+                cache_path=target_cache_path,
+                dataset_name=cfg["dataset"],
+                cache_extra=cache_extra,
+                cluster_method=str(precompute_cfg.get("cluster_method", "kmeans")),
+                hdbscan_min_cluster_size=int(precompute_cfg.get("hdbscan_min_cluster_size", 25)),
+                hdbscan_min_samples=int(precompute_cfg.get("hdbscan_min_samples", 5)),
+            )
     init_medoid_indices = None
     if _init_strategy(cfg) in ("medoid", "cluster"):
         with nvtx_range("capm.initialization_medoids"):

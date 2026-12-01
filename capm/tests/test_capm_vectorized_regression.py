@@ -144,6 +144,7 @@ def _run_reference(d: CAPMDistiller) -> list[dict]:
             d.batch_real_per_class,
             generator=d.dm_generator,
             device=d.device,
+            replacement=False,
         )
         sampled_views = d.pool.sample_views(
             d.num_classes,

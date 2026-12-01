@@ -31,6 +31,7 @@ from typing import Any, Dict, Optional
 
 import numpy as np
 import torch
+import torch.distributed as dist
 
 from utils.distributed import (
     RANK_SEED_STRIDE,
@@ -56,6 +57,16 @@ class BaseMethod(ABC):
         self.device = device
         self.dist_ctx = dist_ctx
         self.out_dir: Path = Path()  # run() 开始后可用
+        info = self.cfg.get("dataset_info", {})
+        mean = info.get("mean")
+        std = info.get("std")
+        if mean is None or std is None:
+            self.image_min = self.image_max = None
+        else:
+            mean_t = torch.as_tensor(mean, dtype=torch.float32, device=device)
+            std_t = torch.as_tensor(std, dtype=torch.float32, device=device)
+            self.image_min = ((0.0 - mean_t) / std_t).view(1, -1, 1, 1)
+            self.image_max = ((1.0 - mean_t) / std_t).view(1, -1, 1, 1)
 
     def _autocast(self):
         """蒸馏前向/损失的 bf16 autocast 上下文。
@@ -109,6 +120,27 @@ class BaseMethod(ABC):
         """各 rank 对 value 的 isfinite 取逻辑与（跳过坏 step 时保持通信一致）。"""
         return all_finite_across_ranks(self.dist_ctx, value)
 
+    def _shared_mean(self, value: float) -> float:
+        """DDP 下对标量取跨 rank 均值；单进程原样返回。"""
+        ctx = self.dist_ctx
+        if ctx is None or not ctx.enabled or ctx.world_size <= 1:
+            return float(value)
+        on_cuda = ctx.device.type == "cuda" and ctx.backend == "nccl"
+        reduced = torch.tensor(
+            [float(value)],
+            dtype=torch.float64,
+            device=ctx.device if on_cuda else torch.device("cpu"),
+        )
+        dist.all_reduce(reduced, op=dist.ReduceOp.SUM)
+        return float(reduced.item()) / ctx.world_size
+
+    def _clamp_images(self, images: torch.Tensor) -> None:
+        """Project image parameters back into the normalized pixel interval."""
+        if self.image_min is None or self.image_max is None:
+            return
+        with torch.no_grad():
+            images.copy_(torch.maximum(torch.minimum(images, self.image_max), self.image_min))
+
     @abstractmethod
     def distill(self) -> Dict[str, Any]:
         """执行方法主体，返回产物 dict（契约见模块 docstring）。"""
@@ -120,7 +152,11 @@ class BaseMethod(ABC):
     def run(self) -> Path:
         cfg = self.cfg
         results_dir = Path(cfg.get("paths", {}).get("results_dir", "results"))
-        run_name = f"{cfg['dataset']}_ipc{cfg['ipc']}_seed{cfg.get('seed', 0)}"
+        run_tag = str(cfg.get("run_tag", "")).strip()
+        if run_tag and any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in run_tag):
+            raise ValueError("run_tag may contain only letters, digits, '_' and '-'")
+        prefix = f"{run_tag}_" if run_tag else ""
+        run_name = f"{prefix}{cfg['dataset']}_ipc{cfg['ipc']}_seed{cfg.get('seed', 0)}"
         self.out_dir = results_dir / self.method_name / run_name
         self.out_dir.mkdir(parents=True, exist_ok=True)
 

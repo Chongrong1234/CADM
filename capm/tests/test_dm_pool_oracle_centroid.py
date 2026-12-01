@@ -69,6 +69,7 @@ def test_dm_pool_oracle_centroid_smoke(tmp_path, monkeypatch):
         "loss_reduction": "sum",
         "distill": {"iterations": 1, "image_lr": 0.1, "batch_real_per_class": 2, "log_interval": 1},
         "oracle_centroid": {"source": "test", "lambda": 1.0, "loss_reduction": "mean"},
+        "diagnostics": {"enabled": True, "interval": 1},
         "pool": {
             "archs": ["Fake"], "checkpoint_epochs": [1], "ckpt_dir": "unused",
             "epoch_weighting": {"mode": "uniform", "alpha": 0.0, "floor": 0.0},
@@ -99,6 +100,17 @@ def test_dm_pool_oracle_centroid_smoke(tmp_path, monkeypatch):
         history = json.load(file)
     assert set(history[0]) == {"iter", "loss", "l_train", "l_pool_centroid", "views"}
     assert torch.isfinite(torch.tensor(history[0]["loss"]))
+    with open(tmp_path / "diagnostics.json", encoding="utf-8") as file:
+        diagnostics = json.load(file)
+    assert len(diagnostics["records"]) == 1
+    assert set(diagnostics["records"][0]) == {
+        "iter",
+        "dm_grad_norm",
+        "oracle_grad_norm",
+        "weighted_oracle_grad_norm",
+        "grad_cosine",
+        "centroid_class_errors",
+    }
 
 
 def test_test_centroid_cache_rejects_signature_mismatch(tmp_path):

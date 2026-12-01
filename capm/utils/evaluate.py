@@ -182,7 +182,7 @@ def train_net(
             eta_min=min_lr,
         )
         scheduler_step_per_batch = True
-    elif scheduler_type == "step_half":
+    elif scheduler_type in {"step_half", "dm_official"}:
         scheduler = None
         scheduler_step_per_batch = False
     elif scheduler_type == "step_milestones":
@@ -206,15 +206,28 @@ def train_net(
 
     accuracy = 0.0
     best_accuracy = 0.0
-    for epoch in range(1, epochs + 1):
+    # The released DM evaluator runs ``range(Epoch + 1)``.  Keep the existing
+    # project-wide epoch convention for other methods and opt into the exact DM
+    # convention only through ``scheduler_type='dm_official'``.
+    epoch_sequence = (
+        range(0, epochs + 1)
+        if scheduler_type == "dm_official"
+        else range(1, epochs + 1)
+    )
+    final_epoch = epochs
+    for epoch in epoch_sequence:
         should_test = (
-            epoch == epochs
-            or (test_interval > 0 and epoch % test_interval == 0)
+            epoch == final_epoch
+            or (
+                test_interval > 0
+                and epoch % test_interval == 0
+                and not (scheduler_type == "dm_official" and epoch == 0)
+            )
             or bool(snapshot_epochs and epoch in snapshot_epochs)
         )
         log_epoch = (
-            epoch == 1
-            or epoch == epochs
+            epoch == epoch_sequence.start
+            or epoch == final_epoch
             or (print_freq > 0 and epoch % print_freq == 0)
             or should_test
         )
@@ -233,7 +246,17 @@ def train_net(
                 scheduler_step_per_batch=scheduler_step_per_batch,
                 amp=amp,
             )
-        if scheduler_type == "step_half" and epoch == epochs // 2 + 1:
+        if scheduler_type == "dm_official" and epoch == epochs // 2 + 1:
+            # Official evaluate_synset reconstructs SGD here, intentionally
+            # clearing momentum buffers rather than only changing group LR.
+            optimizer = torch.optim.SGD(
+                net.parameters(),
+                lr * 0.1,
+                momentum=momentum,
+                weight_decay=weight_decay,
+                nesterov=nesterov,
+            )
+        elif scheduler_type == "step_half" and epoch == epochs // 2 + 1:
             for group in optimizer.param_groups:
                 group["lr"] *= 0.1
         elif scheduler_type == "step_milestones" and scheduler is not None:

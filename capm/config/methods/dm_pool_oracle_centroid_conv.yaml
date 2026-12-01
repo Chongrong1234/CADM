@@ -21,6 +21,10 @@ oracle_centroid:
   lambda: 1.0
   loss_reduction: mean
 
+diagnostics:
+  enabled: false
+  interval: 1000
+
 pool:
   archs: [ConvNet3IN]
   checkpoint_epochs: [200]
