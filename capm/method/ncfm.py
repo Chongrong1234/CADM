@@ -34,7 +34,9 @@ def _frequency_buffers(
     key = (int(num_frequencies), int(dim), dtype, str(device))
     pair = _FREQUENCY_BUFFER_CACHE.get(key)
     if pair is None:
-        pin = torch.empty(int(num_frequencies), int(dim), dtype=dtype).pin_memory()
+        pin = torch.empty(int(num_frequencies), int(dim), dtype=dtype)
+        if device.type == "cuda":
+            pin = pin.pin_memory()
         gpu = torch.empty(int(num_frequencies), int(dim), dtype=dtype, device=device)
         pair = (pin, gpu)
         _FREQUENCY_BUFFER_CACHE[key] = pair

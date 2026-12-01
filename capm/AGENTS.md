@@ -33,7 +33,7 @@ config/methods/    每方法一个 yaml；eval.repeats 统一为 1；capm.yaml �
 scripts/           run_method.py（统一入口）、run_capm.py（CAPM DDP/生产入口）、队列与评测脚本
 tests/             pytest，163 项
 results/ results_v2/ results_np/   结果（多为符号链接或大产物）
-checkpoints  logs  results   → 符号链接到 /root/autodl-tmp/CADM_*
+checkpoints  logs  results   → 符号链接到 /home/dynasty/CADM_{checkpoints,logs,results}
 ```
 
 ## 3. 常用命令
@@ -83,11 +83,11 @@ DDP 约定（`utils/distributed.py` + `method/base.py`，全方法已接入）�
 - **种子**：一律 seeds {42, 43, 44} 三个完整 pipeline seed；`eval.repeats=1`。
   方差来自三个 pipeline seed 的聚合，**不要**在同一个合成集上跑 20 次 eval 报方差。
 - **聚合口径**：每个 seed 取 `*_eval.json` 里 `accs.ConvNet3IN` 一个标量，
-  报 `mean ± sample std`（3 个 seed）。eval JSON 在 `/root/autodl-tmp/CADM_logs/...`。
+  报 `mean ± sample std`（3 个 seed）。eval JSON 在 `/mnt/data2/dynasty/CADM_logs/...`。
 
 ## 5. Git 操作规范
 
-- 远程：`origin = github.com/Chongrong1234/CADM.git`，工作分支即主分支。
+- 远程：`origin = https://github.com/Chongrong1234/CADM`，工作分支即主分支。
 - 提交信息风格参照历史：简短英文祈使句，可带 `chore:`/`refactor:` 前缀
   （如 `Add HDBSCAN-natural CAPM variant, ...`）。提交信息用英文，与仓库历史一致。
 - **任何 `git commit` / `git push` / `git reset` / `git rebase` 等变更操作，
@@ -98,9 +98,9 @@ DDP 约定（`utils/distributed.py` + `method/base.py`，全方法已接入）�
 
 ## 6. 红线（不要做的事）
 
-- 实验运行期间不要删除：`/root/autodl-tmp/CADM_logs/pipeline_3seed`、
-  `/root/autodl-tmp/CADM_results`、`/root/autodl-tmp/CADM_checkpoints/distill`、
-  `/root/autodl-tmp/CADM_logs/lark_codex_bridge`。
+- 实验运行期间不要删除：`/mnt/data2/dynasty/CADM_logs/pipeline_3seed`、
+  `/mnt/data2/dynasty/CADM_results`、`/mnt/data2/dynasty/CADM_checkpoints/distill`、
+  `/mnt/data2/dynasty/CADM_logs/lark_codex_bridge`。
 - 任何情况下不要删除官方资产：`embedders_official`、`target_archs_official`、
   `checkpoints/cache`（聚类/质心缓存，重算一次 ~25min CPU）。
 - 不要 `kill -9` Lark event consumer；必须停止时用 SIGTERM。

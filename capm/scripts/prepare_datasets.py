@@ -71,7 +71,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data-path", default=None,
                         help="data root; defaults to $CADM_DATA_ROOT or the built-in default")
-    parser.add_argument("--source-path", default="/root/autodl-pub")
+    parser.add_argument(
+        "--source-path",
+                        default=os.environ.get("CADM_SOURCE_DATA_ROOT", "/mnt/data2/dynasty/CADM_data"),
+    )
     parser.add_argument("--datasets", nargs="+", default=DATASETS)
     args = parser.parse_args()
 

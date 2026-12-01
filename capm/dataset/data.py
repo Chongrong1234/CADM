@@ -122,8 +122,8 @@ def _load_cifar(dataset_cls, data_path: str, num_classes: int, mean, std):
         transforms.ToTensor(),
         transforms.Normalize(mean=mean, std=std),
     ])
-    dst_train = dataset_cls(data_path, train=True, download=True, transform=transform)
-    dst_test = dataset_cls(data_path, train=False, download=True, transform=transform)
+    dst_train = dataset_cls(data_path, train=True, download=False, transform=transform)
+    dst_test = dataset_cls(data_path, train=False, download=False, transform=transform)
     dst_train.targets = torch.tensor(dst_train.targets, dtype=torch.long)
     dst_test.targets = torch.tensor(dst_test.targets, dtype=torch.long)
     for dst in (dst_train, dst_test):
@@ -162,8 +162,8 @@ def _load_svhn(data_path: str):
         transforms.ToTensor(),
         transforms.Normalize(mean=mean, std=std),
     ])
-    dst_train = tv_datasets.SVHN(data_path, split="train", download=True, transform=transform)
-    dst_test = tv_datasets.SVHN(data_path, split="test", download=True, transform=transform)
+    dst_train = tv_datasets.SVHN(data_path, split="train", download=False, transform=transform)
+    dst_test = tv_datasets.SVHN(data_path, split="test", download=False, transform=transform)
     class_names = [str(c) for c in range(num_classes)]
     dst_train.classes = list(class_names)
     dst_test.classes = list(class_names)
@@ -184,8 +184,8 @@ def _load_mnist(data_path: str):
         transforms.ToTensor(),
         transforms.Normalize(mean=mean, std=std),
     ])
-    dst_train = tv_datasets.MNIST(data_path, train=True, download=True, transform=transform)
-    dst_test = tv_datasets.MNIST(data_path, train=False, download=True, transform=transform)
+    dst_train = tv_datasets.MNIST(data_path, train=True, download=False, transform=transform)
+    dst_test = tv_datasets.MNIST(data_path, train=False, download=False, transform=transform)
     class_names = [str(c) for c in range(num_classes)]
     for dst in (dst_train, dst_test):
         _attach_bulk_metadata(dst, dst.data, "hw", mean, std)

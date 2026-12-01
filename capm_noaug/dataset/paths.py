@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 
 ENV_DATA_ROOT = "CADM_DATA_ROOT"
-DEFAULT_DATA_ROOT = Path("/root/autodl-tmp")
+DEFAULT_DATA_ROOT = Path("/mnt/data2/dynasty/CADM_data")
 
 DATASET_DIRS = {
     "CIFAR10": "cifar-10",

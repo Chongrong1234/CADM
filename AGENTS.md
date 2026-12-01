@@ -34,7 +34,7 @@ L_total = L_DM + lambda_np * L_NP_balanced
   matplotlib、tensorboard、hdbscan、scikit-learn、pillow、nvtx。
 - 精确复现用 `capm/requirements-lock.txt`（AutoDL 环境快照：torch 2.3.0+cu121，
   安装时需 `--index-url https://download.pytorch.org/whl/cu121`）。
-- 硬件环境：AutoDL，2× NVIDIA RTX 4090（24GB）；数据盘 `/root/autodl-tmp/`。
+- 硬件环境：gpu-server-1，2× NVIDIA GPU；共享数据盘 `/mnt/data2/`（可用空间需先检查）。
 - 系统级装有 Nsight Systems（`nsys`），见第 8 节剖析约定。
 
 ## 3. 目录结构
@@ -59,7 +59,7 @@ CADM/
     ├── docs/methods/*.html    # 各方法说明页，由 scripts/gen_roadmap_docs.py 生成
     ├── roadmap.html           # 方法/结果索引页，同由 gen_roadmap_docs.py 生成
     ├── AGENTS.md / HANDOFF.md / TRIAL_LOG.md   # 协作约束 / 实验快照 / 实验台账
-    └── checkpoints logs results  →  符号链接到 /root/autodl-tmp/CADM_{checkpoints,logs,results}
+    └── checkpoints logs results  →  符号链接到 /mnt/data2/dynasty/CADM_{checkpoints,logs,results}
 └── capm_noaug/                # 完全无数据增强对照分支：9 方法（dm/m3d/cafe/idm/iid/dance/ncfm/capm/random），
                                #   剥掉一切增强（DiffAugment/multi-formation/partition/mix init/eval 增强/cutmix）；
                                #   解释器用 capm/.venv，产物落 CADM_noaug_{checkpoints,logs,results}，详见其 AGENTS.md
@@ -152,7 +152,7 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
   方差来自三个 pipeline seed 的聚合，**不要**在同一合成集上跑多次 eval 报方差。
 - **λ 网格**：损失间超参 `lambda_np` 统一取 `{5.0, 1.0, 0.2}`。
 - **聚合口径**：每 seed 取 `*_eval.json` 里 `accs.ConvNet3IN` 一个标量，报
-  `mean ± sample std`（3 个 seed）。eval JSON 在 `/root/autodl-tmp/CADM_logs/...`。
+  `mean ± sample std`（3 个 seed）。eval JSON 在 `/mnt/data2/dynasty/CADM_logs/...`。
 - **实验运行**（根目录 `实验运行规范.md`）：
   1. 长时间实验用 tmux 挂后台运行；
   2. 尽可能充分利用 GPU 算力（队列脚本支持 `PARALLEL=2` 同卡并发等）；
@@ -172,11 +172,12 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
 
 - 数据集规范名：`CIFAR10` / `CIFAR100` / `SVHN` / `TinyImageNet` / `MNIST`。
 - 数据根目录解析优先级（`dataset/paths.py`）：显式参数 > `CADM_DATA_ROOT` 环境变量 >
-  内置默认 `/root/autodl-tmp`（CIFAR10→`cifar-10/`、TinyImageNet→`tiny-imagenet-200/`、
+  内置默认 `/mnt/data2/dynasty/CADM_data`（CIFAR10→`cifar-10/`、TinyImageNet→`tiny-imagenet-200/`、
   SVHN/MNIST→根目录本身）。
 - 运行产物通过符号链接落到数据盘，避免占系统盘：
-  `capm/checkpoints → /root/autodl-tmp/CADM_checkpoints`，`logs → CADM_logs`，
-  `results → CADM_results`。另有 `results_v2/`、`results_np/` 等历史结果目录。
+  `capm/checkpoints → /mnt/data2/dynasty/CADM_checkpoints`，
+  `capm/logs → /mnt/data2/dynasty/CADM_logs`，`capm/results → /mnt/data2/dynasty/CADM_results`。
+  另有 `results_v2/`、`results_np/` 等历史结果目录。
 - checkpoint 命名约定：`{pool.ckpt_dir}/{dataset}/{arch}_epoch{epoch}.pt`。
   `EmbedderPool` 启动时加载全部配置的 checkpoint，缺失/不匹配直接报错。
 
@@ -194,7 +195,7 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
 
 ## 9. Git 规范
 
-- 远程：`origin = github.com/Chongrong1234/CADM.git`，工作分支即 `main`。
+- 远程：`origin = https://github.com/Chongrong1234/CADM`，工作分支即 `main`。
 - 提交信息用英文、简短祈使句，可带 `chore:`/`refactor:`/`test:` 等前缀，与历史一致。
 - **任何 `git commit` / `push` / `reset` / `rebase` 等变更操作必须逐次征得用户明确同意**；
   `git status` / `log` / `diff` 等只读操作可自由执行。
@@ -203,8 +204,9 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
 
 ## 10. 红线（不要做的事）
 
-- 实验运行期间不要删除：`/root/autodl-tmp/CADM_logs/pipeline_3seed`、`CADM_results`、
-  `CADM_checkpoints/distill`、`CADM_logs/lark_codex_bridge`。
+- 实验运行期间不要删除：`/mnt/data2/dynasty/CADM_logs/pipeline_3seed`、
+  `/mnt/data2/dynasty/CADM_results`、`/mnt/data2/dynasty/CADM_checkpoints/distill`、
+  `/mnt/data2/dynasty/CADM_logs/lark_codex_bridge`。
 - 任何情况下不要删除官方资产：`CADM_checkpoints/embedders_official`、
   `target_archs_official`、`checkpoints/cache`（聚类/质心缓存，重算约 25 分钟 CPU）。
 - 不要 `kill -9` Lark event consumer（`scripts/lark_codex_bridge.py`）；须停止时用 SIGTERM。
@@ -247,7 +249,7 @@ python -m torch.distributed.run --nproc_per_node=2 --master_addr=127.0.0.1 \
 
 4.整个实验进程里重复计算部分尽可能放在缓存里面，方便使用
 
-5.实验结果调用larkcli传到https://vcnx5qn8dbx1.feishu.cn/wiki/QLJdwNlEWioUn0kxnEqc4ezXn9b，按照我给定的表头记录实验情况
+5.实验结果调用 larkcli 传到 https://qcnx1ccq7vdr.feishu.cn/wiki/GEHJwLt2kiNuhkkGlWLcrbIRnjc 下的“CADM 实验管理”子文档，按照既定表头记录实验情况
 
 6.修改完代码验证无误push到我的git仓库，在本机我做好了配置
 
