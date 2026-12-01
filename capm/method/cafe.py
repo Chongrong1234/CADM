@@ -266,6 +266,7 @@ class CAFEDistiller(BaseDistiller):
             with nvtx_range(f"{self.method_name}.backward"):
                 loss.backward()
             self._opt_step(image_optimizer)
+            self._clamp_images(images)
             # 只进 history：先存 detach 张量，本方法返回前单次同步取回
             latest_match = matching.detach()
             latest_discrimination = discrimination.detach()

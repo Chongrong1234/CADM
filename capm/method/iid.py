@@ -188,6 +188,7 @@ class IIDDistiller(IDMDistiller):
                 with nvtx_range(f"{self.method_name}.backward"):
                     loss.backward()
                 self._opt_step(image_optimizer)
+                self._clamp_images(images)
                 loss_sum += loss.detach()
 
             self._update_networks(networks, network_optimizers)

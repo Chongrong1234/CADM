@@ -313,6 +313,7 @@ class WMDDDistiller(BaseDistiller):
                 with nvtx_range(f"{self.method_name}.backward"):
                     loss.backward()
                 self._opt_step(image_optimizer)
+                self._clamp_images(images)
 
                 loss_record = loss.detach()
                 barycenter_record = (barycenter_total / self.num_classes).detach()

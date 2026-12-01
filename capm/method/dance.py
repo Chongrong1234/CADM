@@ -258,6 +258,7 @@ class DANCEDistiller(BaseDistiller):
                 with nvtx_range(f"{self.method_name}.backward"):
                     loss.backward()
                 self._opt_step(optimizer)
+                self._clamp_images(images)
                 inner_loss_sum += loss.detach()
 
             calibration_loss_sum = torch.zeros((), dtype=torch.float64, device=self.device)
@@ -274,6 +275,7 @@ class DANCEDistiller(BaseDistiller):
                     with nvtx_range(f"{self.method_name}.backward"):
                         loss.backward()
                     self._opt_step(optimizer)
+                    self._clamp_images(images)
                     calibration_loss_sum += loss.detach()
 
             inner_loss_sums.append(inner_loss_sum)

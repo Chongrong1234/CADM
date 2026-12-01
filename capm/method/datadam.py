@@ -206,6 +206,7 @@ class DataDAMDistiller(BaseDistiller):
             with nvtx_range(f"{self.method_name}.backward"):
                 loss.backward()
             self._opt_step(optimizer)
+            self._clamp_images(images)
 
             loss_record = loss.detach()
             attention_record = attention_loss.detach()

@@ -341,6 +341,7 @@ class GradientMatchingDistiller(BaseDistiller):
                 with nvtx_range(f"{self.method_name}.backward"):
                     loss.backward()
                 self._opt_step(image_optimizer)
+                self._clamp_images(images)
                 if self.np_reg is not None:
                     self.np_reg.finish_step(main_loss_value)
                 loss_acc += loss.detach()
@@ -419,6 +420,7 @@ class GradientMatchingDistiller(BaseDistiller):
             with nvtx_range(f"{self.method_name}.backward"):
                 loss.backward()
             self._opt_step(image_optimizer)
+            self._clamp_images(images)
             if self.np_reg is not None:
                 self.np_reg.finish_step(main_loss_value)
             self._train_network_on_synthetic(net, net_optimizer, images, labels)
