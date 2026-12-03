@@ -1,0 +1,31 @@
+# Training-set clustering ablation requested in the second meeting.
+# K-means targets are built only from the real training split.  No test image
+# or test label enters the prototype cache.
+# Usage: python scripts/run_method.py --method dm \
+#   --np config/np_kmeans_greedy.yaml --device cuda
+lambda_np: 1.0
+prototype_matching: greedy
+
+np_balance:
+  enabled: true
+  mode: ema_tanh
+  ema_decay: 0.99
+  cap_multiplier: 3.0
+  eps: 1.0e-8
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform
+    alpha: 0.0
+    floor: 0.0
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  cluster_method: kmeans
+  hdbscan_min_cluster_size: 25
+  hdbscan_min_samples: 5
+  cache_path: checkpoints/cache/{dataset}_ipc{ipc}_kmeans_train_prototypes_v1.pt

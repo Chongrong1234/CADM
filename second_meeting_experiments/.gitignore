@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Virtual environment
+.venv/
+.venv-qwen/
+venv/
+.env
+.env.*
+.ssh/
+
+# Data and artifacts
+data/
+checkpoints
+checkpoints/
+
+# Logs and experiment outputs
+logs
+logs/
+results
+results/
+results_*/
+tmp_*/
+test_runs/
+profiling/
+*.nsys-rep
+*.sqlite

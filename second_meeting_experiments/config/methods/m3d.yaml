@@ -1,0 +1,43 @@
+# M3D: Dataset Condensation by Minimizing Maximum Mean Discrepancy
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet
+init: mix
+factor: 2                # IDC 式分解参数化：每张存图解码为 factor x factor 张
+ipm: 5                   # iterations per model：同一随机网络连续使用的迭代数
+image_momentum: 0.5
+kernel_scales: [0.25, 0.5, 1.0, 2.0, 4.0]
+dsa: true
+dsa_strategy: color_crop_flip_scale_rotate   # 评测阶段增强（官方 evaluate_synset 默认）
+distill_dsa_strategy: color_crop_cutout      # 蒸馏阶段增强（官方 aug_type）
+dsa_pad: 4
+diffaug_impl: official
+
+distill:
+  iterations: 10000
+  image_lr: 10.0
+  batch_real_per_class: 128
+  log_interval: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

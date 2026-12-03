@@ -1,0 +1,3 @@
+# Use with --method rded.  Synthesis settings remain the official CIFAR recipe.
+paths:
+  results_dir: results/second_meeting/rded_official

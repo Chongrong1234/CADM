@@ -1,0 +1,65 @@
+# Transductive diagnostic: DM plus test centroids from the frozen embedding pool.
+# This result must be reported separately from standard generalization results.
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet3IN
+init: real
+image_momentum: 0.5
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+diffaug_impl: official
+loss_reduction: sum
+
+oracle_centroid:
+  source: test
+  lambda: 1.0
+  loss_reduction: mean
+
+diagnostics:
+  enabled: false
+  interval: 1000
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform
+    alpha: 0.0
+    floor: 0.0
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256
+  log_interval: 100
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  train_target_cache: checkpoints/cache/{dataset}_independent_prototypes_v3_seed{seed}.pt
+  test_centroid_cache: checkpoints/cache/{dataset}_pool_test_centroids_v1_seed{seed}.pt
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: true
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

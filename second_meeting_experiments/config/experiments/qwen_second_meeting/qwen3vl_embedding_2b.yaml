@@ -1,0 +1,19 @@
+# Supported model-size ablation for the official Qwen3-VL embedding family.
+# Use with --method dm_qwen_vl_oracle_centroid.
+run_tag: qwen3vl_embedding2b_l100
+init: qwen_herding
+
+initialization:
+  ranked_indices_cache: /mnt/data2/dynasty/CADM_checkpoints/cache/CIFAR10_qwen3vl_embedding2b_single_train_rankings_v2.pt
+
+qwen_oracle:
+  model_id: Qwen/Qwen3-VL-Embedding-2B
+  model_path: /mnt/data2/dynasty/foundation_models/Qwen3-VL-Embedding-2B
+  # Current official model-repository head observed during the second-meeting
+  # audit.  The local copy and cache provenance are validated before use.
+  revision: 9f2f7e710d6d81056aa5c0a4f04764fec6bb7bda
+  output_dim: 2048
+  test_centroid_cache: /mnt/data2/dynasty/CADM_checkpoints/cache/CIFAR10_qwen3vl_embedding2b_test_centroids_v4.pt
+
+paths:
+  results_dir: results/second_meeting/qwen3vl_embedding2b

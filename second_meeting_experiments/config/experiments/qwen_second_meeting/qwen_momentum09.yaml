@@ -1,0 +1,3 @@
+# T6: high-momentum image-optimizer control for the augmented DM + Qwen run.
+run_tag: qwen_momentum09_l100
+image_momentum: 0.9

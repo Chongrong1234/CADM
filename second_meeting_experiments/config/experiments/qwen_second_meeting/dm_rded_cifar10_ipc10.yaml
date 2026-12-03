@@ -1,0 +1,3 @@
+# Use with --method dm_rded.  DM is unchanged after RDED initialization.
+paths:
+  results_dir: results/second_meeting/dm_rded

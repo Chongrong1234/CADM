@@ -1,0 +1,7 @@
+# T6 control: lambda=0 gives an exact DM-gradient path inside the Qwen method,
+# while testing the same zero-momentum image optimizer implementation.
+run_tag: qwen_dm_only_momentum0
+image_momentum: 0.0
+
+qwen_oracle:
+  lambda: 0.0

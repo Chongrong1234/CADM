@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览 · CADM/CAPM Roadmap</title>
+<style>
+:root{--fg:#1f2328;--muted:#59636e;--line:#d1d9e0;--accent:#0969da;--bg:#ffffff;--soft:#f6f8fa;}
+*{box-sizing:border-box;}
+body{font-family:-apple-system,"Segoe UI","Noto Sans SC","PingFang SC",sans-serif;color:var(--fg);
+background:var(--bg);margin:0;line-height:1.65;}
+.wrap{max-width:980px;margin:0 auto;padding:32px 20px 64px;}
+h1{font-size:1.7rem;border-bottom:2px solid var(--line);padding-bottom:.3em;}
+h2{font-size:1.25rem;margin-top:2em;border-bottom:1px solid var(--line);padding-bottom:.2em;}
+h3{font-size:1.05rem;margin-top:1.4em;}
+a{color:var(--accent);text-decoration:none;} a:hover{text-decoration:underline;}
+code,pre{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--soft);
+border-radius:6px;font-size:.9em;}
+code{padding:.15em .4em;} pre{padding:12px 14px;overflow-x:auto;border:1px solid var(--line);}
+table{border-collapse:collapse;width:100%;margin:1em 0;font-size:.92rem;}
+th,td{border:1px solid var(--line);padding:6px 10px;text-align:left;vertical-align:top;}
+th{background:var(--soft);}
+.muted{color:var(--muted);}
+.badge{display:inline-block;padding:1px 8px;border-radius:10px;font-size:.78rem;background:var(--soft);
+border:1px solid var(--line);color:var(--muted);margin-right:6px;}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px;margin:1em 0;}
+.card{border:1px solid var(--line);border-radius:8px;padding:12px 14px;background:var(--bg);}
+.card h3{margin:0 0 4px;font-size:1rem;}
+.card p{margin:4px 0 0;font-size:.86rem;color:var(--muted);}
+.nav{margin:14px 0;font-size:.92rem;}
+.phase{border-left:3px solid var(--accent);padding:4px 14px;margin:14px 0;background:var(--soft);border-radius:0 6px 6px 0;}
+ul{padding-left:1.4em;}
+footer{margin-top:3em;padding-top:1em;border-top:1px solid var(--line);color:var(--muted);font-size:.82rem;}
+</style>
+</head>
+<body>
+<div class="wrap">
+<h1>CADM/CAPM 实现 Roadmap 总览</h1>
+<p class="muted">数据集蒸馏研究仓库 · 主 benchmark：CIFAR-10, IPC=10, 评测架构 ConvNet3IN · 协议：seeds {42,43,44}，eval.repeats=1，mean±std 聚合自三个 pipeline seed。权威状态见 <code>HANDOFF.md</code> / <code>TRIAL_LOG.md</code>，协作约束见 <code>AGENTS.md</code>。</p>
+<h2>Roadmap 阶段</h2>
+<div class="phase"><strong>阶段 1 · 统一框架</strong><br>所有方法注册进统一 registry（registry/methods.py），统一入口 scripts/run_method.py，统一产物 artifact.pt + meta.json（results/{method}/{dataset}_ipc{ipc}_seed{seed}/）。CAPM 因流程特殊保留专用入口 scripts/run_capm.py。</div>
+<div class="phase"><strong>阶段 2 · DM-first CAPM 主实验（已完成）</strong><br>dm / random / capm × seeds {42,43,44}，eval.repeats=1，方差来自三个完整 pipeline seed。确立 DM=49.26±0.91 参照与 CAPM 基本盘。</div>
+<div class="phase"><strong>阶段 3 · NP 项消融（已完成）</strong><br>λ 网格 {5.0, 1.0, 0.2}；greedy vs random 分配；kmeans vs 递归二分 HDBSCAN vs HDBSCAN-natural；pool 构成（ep100 单 checkpoint、DSA 重训池）。结论：λ=5 塌缩；λ∈{1.0,0.2} 健康；random 分配已超 DM；强制 IPC=10 簇不逊于自然簇数；当前最佳 hdbscan greedy λ1 = 50.66±0.26。</div>
+<div class="phase"><strong>阶段 4 · 官方 baseline 复现与修正（进行中）</strong><br>统一协议下 idm/iid/m3d/cafe/herding 低于原论文；修正版重跑（results_v2 + run_baselines_fixed_queue.sh）中 herding/iid 已对齐官方，m3d +14.5 后仍 -7.6；cafe/idm/cafe_dsa/dsdm 排队。IDM 差距定位为缺 tiled aug init、syn_ce、net_decay。</div>
+<div class="phase"><strong>阶段 5 · 汇总与写作（下一步）</strong><br>补齐修正版 baseline，合并主表（ ours vs 官方），整理 CAPM 消融结论，进入论文撰写。真实数据上界 87.96±0.20，IPC10 仍有 ~37 点空间。</div>
+<h2>主结果（CIFAR-10 IPC10，ConvNet3IN，3-seed 协议 mean±std）</h2>
+<table>
+<tr><th>方法</th><th>mean±std</th><th>说明</th></tr>
+<tr><td>random</td><td>26.49±1.17</td><td>下界</td></tr>
+<tr><td>dm</td><td>49.26±0.91</td><td>核心参照基线</td></tr>
+<tr><td>capm（kmeans greedy λ1）</td><td>48.66±0.74</td><td>首个 DM-first CAPM</td></tr>
+<tr><td>capm（hdbscan greedy λ1）</td><td>50.66±0.26</td><td>当前最佳，+1.40 vs DM</td></tr>
+<tr><td>capm（hdbscan random λ1）</td><td>50.51±0.48</td><td>random 分配同样有效</td></tr>
+<tr><td>真实数据上界</td><td>87.96±0.20</td><td>full real data upper bound</td></tr>
+</table>
+<h2>CAPM 消融（λ × 变体，random/greedy 为合成图→质心分配模式）</h2>
+<table>
+<tr><th>变体</th><th>λ=5.0</th><th>λ=1.0</th><th>λ=0.2</th></tr>
+<tr><td>kmeans · random</td><td>47.59±0.47</td><td>50.31±0.44</td><td>49.90±0.96</td></tr>
+<tr><td>kmeans · greedy</td><td>—</td><td>48.66±0.74</td><td>—</td></tr>
+<tr><td>hdbscan · random</td><td>44.10±1.01</td><td>50.51±0.48</td><td>50.30±0.37</td></tr>
+<tr><td>hdbscan · greedy</td><td>44.36±0.65</td><td>50.66±0.26</td><td>50.06±0.17</td></tr>
+<tr><td>hdbscan_natural · random</td><td>43.42±0.45</td><td>50.12±0.48</td><td>50.11±0.10</td></tr>
+<tr><td>ep100 单 checkpoint 池 · random</td><td>45.12±0.38</td><td>49.93±0.79</td><td>50.05±0.57</td></tr>
+<tr><td>DSA 重训池 · random</td><td>46.10±0.25</td><td>49.60±0.57</td><td>49.26±0.54</td></tr>
+<tr><td>DSA 池 + hdbscan · random</td><td>45.93±0.82</td><td>48.93±0.94</td><td>49.44±0.62</td></tr>
+<tr><td>pool 测试质心（oracle 诊断）</td><td>48.89±1.12</td><td>49.10±0.68</td><td>49.50±0.57</td></tr>
+</table>
+<h2>官方 baseline 复现（统一 3-seed 协议；修正版 = results_v2 修正实现重跑）</h2>
+<table>
+<tr><th>方法</th><th>本仓库 v1</th><th>修正版 v2</th><th>官方论文</th><th>结论</th></tr>
+<tr><td>dc</td><td>44.83±0.94</td><td>—</td><td>44.9±0.5</td><td>对齐</td></tr>
+<tr><td>dsa</td><td>50.99±0.72</td><td>—</td><td>52.1±0.5</td><td>-1.1</td></tr>
+<tr><td>dcc</td><td>48.31±0.79</td><td>—</td><td>49.4±0.5</td><td>-1.1</td></tr>
+<tr><td>dsac</td><td>50.83±0.65</td><td>—</td><td>—</td><td>DCC+DSA 组合</td></tr>
+<tr><td>cafe</td><td>39.92±0.74</td><td>重跑中</td><td>46.3±0.6</td><td>-6.4</td></tr>
+<tr><td>cafe_dsa</td><td>46.83±0.62</td><td>排队</td><td>—</td><td></td></tr>
+<tr><td>datadam</td><td>39.96±1.96</td><td>—</td><td>—</td><td></td></tr>
+<tr><td>idm</td><td>50.47±1.08</td><td>重跑中</td><td>58.6±0.1</td><td>差距已定位：缺官方组件</td></tr>
+<tr><td>iid</td><td>48.26±1.26</td><td>59.37±0.16</td><td>59.9±0.1</td><td>修正版对齐</td></tr>
+<tr><td>m3d</td><td>41.37±0.28</td><td>55.88±0.60</td><td>63.5±0.2</td><td>修正版仍 -7.6</td></tr>
+<tr><td>optical</td><td>49.29±0.43</td><td>—</td><td>—</td><td></td></tr>
+<tr><td>wmdd</td><td>22.58±1.06</td><td>—</td><td>—</td><td></td></tr>
+<tr><td>idc</td><td>46.30±0.55</td><td>—</td><td>—</td><td></td></tr>
+<tr><td>herding</td><td>11.80±2.46</td><td>30.17±0.61</td><td>31.6±0.7</td><td>修正版对齐</td></tr>
+<tr><td>kcenter</td><td>21.07±2.83</td><td>—</td><td>14.7±0.7</td><td>官方数值本身异常</td></tr>
+</table>
+<h2>方法索引（点击进入子页面）</h2>
+<h3>主方法（Ours)</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/capm.html">CAPM（本项目主方法）</a></h3><p><span class="badge">distiller</span><code>capm</code></p><p>当前最佳：HDBSCAN 聚类 + greedy 匹配 λ=1 → 50.66±0.26（DM 49.26±0.91，+1.40）。</p></div>
+</div>
+<h3>诊断 / Oracle</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/dm_pool_oracle_centroid.html">DM + Pool 测试质心（oracle 诊断）</a></h3><p><span class="badge">distiller</span><code>dm_pool_oracle_centroid</code></p><p>λ5/1/0.2 = 48.89±1.12 / 49.10±0.68 / 49.50±0.57；单视角 conv 版 = 48.86±0.67 / 48.87±0.81 / 49.16±0.95。均不超 DM（49.26）。</p></div>
+<div class="card"><h3><a href="docs/methods/dm_qwen_vl_oracle_centroid.html">DM + Qwen Task-Specific Loss（oracle）</a></h3><p><span class="badge">distiller</span><code>dm_qwen_vl_oracle_centroid</code></p><p>第二次指导会议后的新矩阵尚未运行，不填写预测结果。</p></div>
+</div>
+<h3>Coreset 选择器</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/random.html">Random（均匀随机选择）</a></h3><p><span class="badge">selector</span><code>random</code></p><p>26.49±1.17（3-seed 协议）。</p></div>
+<div class="card"><h3><a href="docs/methods/herding.html">Herding</a></h3><p><span class="badge">selector</span><code>herding</code></p><p>修正版（results_v2）30.17±0.61，对齐官方 31.6±0.7；旧实现 11.80±2.46 已废弃。</p></div>
+<div class="card"><h3><a href="docs/methods/kcenter.html">k-Center Greedy</a></h3><p><span class="badge">selector</span><code>kcenter</code></p><p>21.07±2.83（官方表格数值 14.7±0.7 本身异常）。</p></div>
+</div>
+<h3>梯度匹配</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/dc.html">DC（Gradient Matching）</a></h3><p><span class="badge">distiller</span><code>dc</code></p><p>44.83±0.94，对齐官方 44.9±0.5。</p></div>
+<div class="card"><h3><a href="docs/methods/dsa.html">DSA（Differentiable Siamese Augmentation）</a></h3><p><span class="badge">distiller</span><code>dsa</code></p><p>50.99±0.72（官方 52.1±0.5，-1.1）。</p></div>
+<div class="card"><h3><a href="docs/methods/dcc.html">DCC（Dataset Condensation with Contrastive signals）</a></h3><p><span class="badge">distiller</span><code>dcc</code></p><p>48.31±0.79（官方 49.4±0.5，-1.1）。</p></div>
+<div class="card"><h3><a href="docs/methods/dsac.html">DSAC（DSA + DCC 组合）</a></h3><p><span class="badge">distiller</span><code>dsac</code></p><p>50.83±0.65（官方表无此格）。</p></div>
+</div>
+<h3>分布匹配</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/rded.html">RDED（官方选择基线）</a></h3><p><span class="badge">distiller</span><code>rded</code></p><p>新正式 3-seed 结果待跑。</p></div>
+<div class="card"><h3><a href="docs/methods/dm_rded.html">DM + RDED 初始化</a></h3><p><span class="badge">distiller</span><code>dm_rded</code></p><p>新正式 3-seed 结果待跑。</p></div>
+<div class="card"><h3><a href="docs/methods/dm_global_mean.html">DM Global Mean（消融）</a></h3><p><span class="badge">distiller</span><code>dm_global_mean</code></p><p>新正式 3-seed 结果待跑。</p></div>
+<div class="card"><h3><a href="docs/methods/dm.html">DM（Distribution Matching）</a></h3><p><span class="badge">distiller</span><code>dm</code></p><p>49.26±0.91（3-seed 协议；CAPM 的对比锚点）。</p></div>
+<div class="card"><h3><a href="docs/methods/idm.html">IDM（Improved Distribution Matching）</a></h3><p><span class="badge">distiller</span><code>idm</code></p><p>50.47±1.08（官方 58.6±0.1，-8.1）；修正版重跑进行中。</p></div>
+<div class="card"><h3><a href="docs/methods/iid.html">IID（Inter-sample &amp; Inter-feature Relations）</a></h3><p><span class="badge">distiller</span><code>iid</code></p><p>修正版（results_v2）59.37±0.16，对齐官方 59.9±0.1；旧实现 48.26±1.26 已废弃。</p></div>
+<div class="card"><h3><a href="docs/methods/m3d.html">M3D（Maximum Mean Discrepancy）</a></h3><p><span class="badge">distiller</span><code>m3d</code></p><p>修正版（results_v2）55.88±0.60（官方 63.5±0.2，仍 -7.6）；旧实现 41.37±0.28 已废弃。</p></div>
+<div class="card"><h3><a href="docs/methods/dsdm.html">DSDM（Diversified Semantic Distribution Matching）</a></h3><p><span class="badge">distiller</span><code>dsdm</code></p><p>修正版重跑排队中（fixed_q_gpu0b）。</p></div>
+<div class="card"><h3><a href="docs/methods/dance.html">DANCE（Dual-View Distribution Alignment）</a></h3><p><span class="badge">distiller</span><code>dance</code></p><p>统一协议基线队列已完成（见 roadmap 主表）。</p></div>
+</div>
+<h3>特征 / 注意力匹配</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/cafe.html">CAFE（Learning to Condense by Aligning Features）</a></h3><p><span class="badge">distiller</span><code>cafe</code></p><p>v1 39.92±0.74（官方 46.3±0.6，-6.4）；修正版重跑进行中。</p></div>
+<div class="card"><h3><a href="docs/methods/cafe_dsa.html">CAFE + DSA</a></h3><p><span class="badge">distiller</span><code>cafe_dsa</code></p><p>v1 46.83±0.62；修正版重跑排队中。</p></div>
+<div class="card"><h3><a href="docs/methods/datadam.html">DataDAM（Attention Matching）</a></h3><p><span class="badge">distiller</span><code>datadam</code></p><p>v1 39.96±1.96。</p></div>
+</div>
+<h3>参数化 / 轨迹</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/idc.html">IDC（Efficient Synthetic-Data Parameterization）</a></h3><p><span class="badge">distiller</span><code>idc</code></p><p>v1 46.30±0.55。</p></div>
+<div class="card"><h3><a href="docs/methods/dream.html">DREAM（Representative Matching）</a></h3><p><span class="badge">distiller</span><code>dream</code></p><p>统一协议基线队列已完成（见 roadmap 主表）。</p></div>
+</div>
+<h3>最优传输 / 度量</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/wmdd.html">WMDD（Wasserstein Metric）</a></h3><p><span class="badge">distiller</span><code>wmdd</code></p><p>v1 22.58±1.06。</p></div>
+<div class="card"><h3><a href="docs/methods/optical.html">OPTICAL（OT Contribution Allocation）</a></h3><p><span class="badge">distiller</span><code>optical</code></p><p>v1 49.29±0.43。</p></div>
+</div>
+<h3>隐空间 / 分布函数匹配</h3>
+<div class="cards">
+<div class="card"><h3><a href="docs/methods/ncfm.html">NCFM（Neural Characteristic Function Matching）</a></h3><p><span class="badge">distiller</span><code>ncfm</code></p><p>无增强纯口径由 capm_noaug 分支负责（见 capm_noaug/AGENTS.md）。</p></div>
+</div>
+<h2>快速命令</h2>
+<pre>.venv/bin/python -m pytest tests/ -q
+.venv/bin/python scripts/run_method.py --method dm --config config/methods/dm.yaml
+.venv/bin/python scripts/run_capm.py --config config/methods/capm_cifar10_ipc10.yaml</pre>
+<footer>由 <code>scripts/gen_roadmap_docs.py</code> 生成；数据源：HANDOFF.md / TRIAL_LOG.md（2026-08-22 快照）。</footer>
+</div>
+</body>
+</html>

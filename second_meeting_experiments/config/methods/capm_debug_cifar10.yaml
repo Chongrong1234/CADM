@@ -1,0 +1,57 @@
+# Fast CAPM smoke recipe: CIFAR-10, IPC=1, one MLP checkpoint.
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+seed: 42
+
+ipc: 1
+lambda_np: 1.0
+# 引擎在缺省 model 时回退 initialization.target_arch（MLP）；合并 capm.yaml 默认
+# （model: ConvNet3IN）后必须显式钉住，行为不变。
+model: MLP
+
+pool:
+  archs: [MLP]
+  checkpoint_epochs: [1]
+  ckpt_dir: test_runs/capm_debug/embedders
+
+initialization:
+  target_arch: MLP
+  target_checkpoint_epoch: 1
+
+distill:
+  iterations: 10
+  image_lr: 0.1
+  # 引擎缺省 batch_real_per_class=ipc（=1）；合并 capm.yaml 默认（256）后须显式钉住。
+  batch_real_per_class: 1
+  log_interval: 1
+  save_interval: 10
+
+embedder_train:
+  epochs: 1
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 512
+  print_freq: 50
+
+eval:
+  epochs: 1
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  min_lr: 0.0001
+  batch_size: 512
+  print_freq: 50
+  workers: 2
+
+precompute:
+  batch_size: 1024
+  kmeans_iterations: 1
+  cache_path: test_runs/capm_debug/cache/{dataset}_mlp_epoch1_ipc1_prototypes.pt
+
+paths:
+  checkpoint_dir: test_runs/capm_debug
+  log_dir: test_runs/capm_debug/logs

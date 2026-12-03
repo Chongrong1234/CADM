@@ -1,0 +1,4 @@
+# Plain DM high-momentum control; use with --method dm.
+image_momentum: 0.9
+paths:
+  results_dir: results/second_meeting/dm_momentum09

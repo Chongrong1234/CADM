@@ -1,0 +1,60 @@
+# Official NCFM CIFAR-10 IPC=10 recipe, with all augmentation disabled.
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+model: ConvNet
+init: mix
+factor: 2
+decode_type: single
+decoder_pad_value: 0.0
+batch_syn_max: 100000
+
+# Official NCFM characteristic-function settings.
+num_frequencies: 4096
+loss_scale: 300.0
+amplitude_weight: 0.5
+phase_weight: 0.5
+dsa: false
+dsa_strategy: none
+diffaug_impl: official
+
+pool:
+  arch: ConvNet
+  num_models: 20
+  epochs: 60
+  ckpt_dir: checkpoints/ncfm_official
+
+distill:
+  iterations: 20000
+  image_lr: 0.001
+  image_weight_decay: 0.0005
+  image_scheduler_factor: 0.5
+  image_scheduler_patience: 500
+  batch_real_per_class: 1024
+  log_interval: 100
+
+eval:
+  epochs: 2000
+  batch_size: 128
+  optimizer: adamw
+  adamw_lr: 0.001
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  repeats: 1
+  scheduler: step_quarters
+  augment_train: false
+  select_best: true
+  test_interval: 100
+  print_freq: 100
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs/ncfm_official
+  results_dir: results_ncfm_official

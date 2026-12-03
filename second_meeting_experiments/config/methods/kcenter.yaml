@@ -1,0 +1,42 @@
+# K-Center：贪心覆盖 coreset（DeepCore kCenterGreedy 适配）
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+balance: true
+replace: false
+model: ConvNet3IN       # 嵌入网络：official DM/DC ConvNet variant
+
+selection:
+  epochs: 200           # 嵌入网络在真实数据上的训练轮数
+  batch_size: 256
+  optimizer: SGD
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  test_interval: 20
+  test_fraction: 0.1
+  workers: 4
+  print_freq: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: false
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

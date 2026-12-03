@@ -1,0 +1,42 @@
+# Random：均匀随机抽样 coreset 基线（DeepCore Uniform 适配）
+dataset: CIFAR10
+data_path: null  # 缺省由 dataset/paths.py 解析：CADM_DATA_ROOT 环境变量优先，否则内置默认
+normalization: dm_official
+seed: 42
+
+ipc: 10
+balance: true           # true 时每类恰好 ipc 个样本
+replace: false          # 是否有放回采样
+model: ConvNet3IN       # 占位（random 不使用网络）
+
+selection:              # DeepCore coreset 方法运行时参数（random 多数不用，保持三件套结构一致）
+  epochs: 200
+  batch_size: 256
+  optimizer: SGD
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: true
+  test_interval: 20
+  test_fraction: 0.1
+  workers: 4
+  print_freq: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: step_half
+  augment_train: false
+  print_freq: 50
+  workers: 0
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

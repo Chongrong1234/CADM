@@ -1,0 +1,4 @@
+# T6: isolate synthetic-image SGD momentum while preserving every other
+# augmented DM + Qwen setting.
+run_tag: qwen_momentum0_l100
+image_momentum: 0.0

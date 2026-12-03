@@ -1,0 +1,17 @@
+# gpu-server-1 / Python 3.12 / Linux CUDA 12.1 的可安装锁定快照：
+#   pip install torch==2.3.0+cu121 torchvision==0.18.0+cu121 \
+#     --index-url https://download.pytorch.org/whl/cu121
+#   pip install -r requirements-lock.txt --no-deps
+# （torch/torchvision 两行已列出，第二步用 --no-deps 避免切换到 CPU wheel。）
+# 日常新环境安装用 requirements.txt（下限约束）即可。
+torch==2.3.0+cu121
+torchvision==0.18.0+cu121
+numpy==2.2.6
+pyyaml==6.0.3
+pytest==9.1.1
+matplotlib==3.11.2
+tensorboard==2.21.0
+hdbscan==0.8.44
+scikit-learn==1.7.2
+pillow==12.2.0
+nvtx==0.2.16

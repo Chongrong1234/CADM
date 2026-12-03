@@ -1,0 +1,17 @@
+# T2: forty 32x32 learnable images per class are grouped into ten exact 2x2
+# 64x64 Qwen inputs.  DM and evaluation remain honest IPC40; the run must not
+# be reported as an IPC10 result merely because Qwen sees ten mosaics.
+run_tag: qwen_rded_mosaic_ipc40_l100
+ipc: 40
+init: qwen_herding
+
+initialization:
+  cycle_size: 40
+  ranked_indices_cache: /mnt/data2/dynasty/CADM_checkpoints/cache/CIFAR10_qwen3vl_embedding8b_mosaic2_train_rankings_v2.pt
+
+qwen_oracle:
+  centroid_algorithm_version: l2norm_image_mean_l2norm_v2_layout_aware
+  input_layout: same_class_mosaic
+  mosaic_factor: 2
+  syn_batch_size: 10
+  test_centroid_cache: /mnt/data2/dynasty/CADM_checkpoints/cache/CIFAR10_qwen3vl_embedding8b_test_mosaic2_centroids_v4.pt

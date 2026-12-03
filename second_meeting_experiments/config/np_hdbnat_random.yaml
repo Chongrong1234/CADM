@@ -1,0 +1,31 @@
+# NP 即插即用正则：HDBSCAN 自然簇数（不固定每类质心数）+ random 匹配，lambda=1。
+# 用法：python scripts/run_method.py --method ncfm --np config/np_hdbnat_random.yaml \
+#         --override paths.results_dir=results_np
+# dataset / seed / normalization / ipc 由 run_method 从主配置继承。
+# 自然簇缓存为确定性聚类、跨 seed 共享（cache 路径无 {seed}）。
+lambda_np: 1.0
+prototype_matching: random
+
+np_balance:
+  enabled: true
+  mode: ema_tanh
+  ema_decay: 0.99
+  cap_multiplier: 3.0
+  eps: 1.0e-8
+
+pool:
+  archs: [ConvNet3, VGG11, ResNet18, MobileNetV2, ViTTiny, MLPMixerS]
+  checkpoint_epochs: [20, 40, 60, 80, 100, 120, 140, 160, 180, 200]
+  ckpt_dir: checkpoints/embedders_official
+  epoch_weighting:
+    mode: uniform
+    alpha: 0.0
+    floor: 0.0
+
+precompute:
+  batch_size: 512
+  kmeans_iterations: 50
+  cluster_method: hdbscan_natural
+  hdbscan_min_cluster_size: 25
+  hdbscan_min_samples: 5
+  cache_path: checkpoints/cache/{dataset}_hdbscan_natural_prototypes_v1.pt

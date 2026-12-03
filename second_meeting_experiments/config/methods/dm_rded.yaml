@@ -1,0 +1,57 @@
+# Official DM whose only changed variable is RDED-selected initialization.
+dataset: CIFAR10
+data_path: null
+normalization: dm_official
+seed: 42
+run_tag: ""
+
+ipc: 10
+model: ConvNet3IN
+init: real
+image_momentum: 0.5
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+dsa_pad: 4
+diffaug_impl: official
+loss_reduction: sum
+
+rded:
+  factor: 1
+  candidate_images_per_class: 300
+  num_crops: 5
+  crop_scale_min: 0.08
+  crop_scale_max: 1.0
+  score_batch_size: 300
+  jpeg_roundtrip: true
+  observer:
+    architecture: rded_conv3_bn_official
+    checkpoint: checkpoints/rded_official/cifar10_conv3.pth
+    state_key: model
+    input_mean: [0.485, 0.456, 0.406]
+    input_std: [0.229, 0.224, 0.225]
+
+distill:
+  iterations: 20000
+  image_lr: 1.0
+  batch_real_per_class: 256
+  log_interval: 100
+
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: dm_official
+  augment_train: true
+  print_freq: 50
+  workers: 0
+  test_interval: 10
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results

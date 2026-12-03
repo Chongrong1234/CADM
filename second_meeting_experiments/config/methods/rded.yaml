@@ -1,0 +1,70 @@
+# Official RDED CIFAR-10 synthesis with the repository's unified evaluation.
+# The official RDED CIFAR script uses factor=1, mipc=300, and five crops.
+dataset: CIFAR10
+data_path: null
+normalization: dm_official
+seed: 42
+run_tag: ""
+
+ipc: 10
+
+# Used only by the unified synthetic-set evaluator below.
+dsa: true
+dsa_strategy: color_crop_cutout_flip_scale_rotate
+diffaug_impl: official
+
+rded:
+  factor: 1
+  candidate_images_per_class: 300
+  num_crops: 5
+  crop_scale_min: 0.08
+  crop_scale_max: 1.0
+  score_batch_size: 300
+  # Official save_images writes JPEG before any retraining/evaluation.
+  jpeg_roundtrip: true
+  observer:
+    architecture: rded_conv3_bn_official
+    checkpoint: checkpoints/rded_official/cifar10_conv3.pth
+    state_key: model
+    input_mean: [0.485, 0.456, 0.406]
+    input_std: [0.229, 0.224, 0.225]
+
+# Additional reproduction of RDED's own released retraining/evaluation
+# protocol.  This is intentionally separate from the unified evaluator below.
+paper_eval:
+  epochs: 300
+  batch_size: 50
+  workers: 4
+  adamw_lr: 0.001
+  adamw_weight_decay: 0.01
+  temperature: 20.0
+  cutmix_alpha: 1.0
+  max_scale_crops: 1.0
+  gradient_accumulation_steps: 1
+  test_interval: 10
+  select_after_fraction: 0.8
+  # The canonical RDED artifact already crossed the JPEG boundary.
+  jpeg_roundtrip: false
+
+# This block is the common CADM/DM evaluation protocol, not RDED's paper
+# retraining recipe.  Keeping it here makes the baseline directly comparable
+# to DM/CAPM under one evaluator.
+eval:
+  epochs: 1000
+  lr: 0.01
+  momentum: 0.9
+  weight_decay: 0.0005
+  nesterov: false
+  min_lr: 0.0
+  batch_size: 256
+  repeats: 1
+  scheduler: dm_official
+  augment_train: true
+  print_freq: 50
+  workers: 0
+  test_interval: 10
+
+paths:
+  checkpoint_dir: checkpoints
+  log_dir: logs
+  results_dir: results
